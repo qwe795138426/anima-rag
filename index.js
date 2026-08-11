@@ -3713,14 +3713,23 @@ async function init(router) {
                 res.setHeader("Connection", "keep-alive");
                 if (response.body.pipe) {
                     response.body.pipe(res);
+                    response.body.on('error', (pipeErr) => {
+                        console.error(`[Anima Proxy] 流管道错误:`, pipeErr);
+                        try { res.end(); } catch (_) {}
+                    });
                 } else {
                     const reader = response.body.getReader();
-                    while (true) {
-                        const { done, value } = await reader.read();
-                        if (done) break;
-                        res.write(Buffer.from(value));
+                    try {
+                        while (true) {
+                            const { done, value } = await reader.read();
+                            if (done) break;
+                            res.write(Buffer.from(value));
+                        }
+                        res.end();
+                    } catch (streamErr) {
+                        console.error(`[Anima Proxy] 流读取中断:`, streamErr);
+                        try { res.end(); } catch (_) {}
                     }
-                    res.end();
                 }
             } else {
                 const data = await response.json();
@@ -3728,7 +3737,11 @@ async function init(router) {
             }
         } catch (error) {
             console.error(`[Anima Proxy] 崩溃:`, error);
-            res.status(500).json({ error: error.message });
+            if (!res.headersSent) {
+                res.status(502).json({ error: error.message });
+            } else {
+                try { res.end(); } catch (_) {}
+            }
         }
     });
 
