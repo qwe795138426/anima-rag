@@ -2,6 +2,13 @@ const fs = require("fs");
 const path = require("path");
 const MiniSearch = require("minisearch");
 const { add_word, cut_for_search } = require("jieba-wasm");
+const {
+    isIgnoredSliceId,
+    normalizeCollectionId,
+    normalizeIgnoreIds,
+    shouldApplyIgnoreToCollection,
+} = require("./ignore_filter");
+const { findAffectedDocuments } = require("./dictionary_reindex");
 
 const BM25_ROOT = path.join(__dirname, "data", "bm25_indexes");
 
@@ -346,7 +353,7 @@ class BM25Engine {
         } else if (fs.existsSync(indexPath)) {
             const data = fs.readFileSync(indexPath, "utf8");
             miniSearch = MiniSearch.loadJSON(data, {
-                fields: ["text"],
+                fields: ["searchableText"],
                 storeFields: [
                     "id",
                     "text",
@@ -354,6 +361,9 @@ class BM25Engine {
                     "timestamp",
                     "index",
                     "batch_id",
+                    "chunk_index",
+                    "doc_name",
+                    "_source_db",
                 ],
                 tokenize: this._tokenize,
             });
@@ -415,18 +425,23 @@ class BM25Engine {
             });
 
             const doc = {
-                id: String(slice.index),
+                id: String(slice.id ?? slice.index),
                 index: slice.index,
                 text: slice.text,
                 tags: finalTags.length > 0 ? [...new Set(finalTags)] : [],
                 timestamp: slice.timestamp || Date.now(),
                 batch_id: slice.batch_id || 0,
+                chunk_index: slice.chunk_index,
+                doc_name: slice.doc_name,
                 searchableText: searchableParts.join(" "), // ⚠️ 修复：拼装隐藏搜索域
                 _source_db: safeDbId,
             };
 
-            if (miniSearch.has(doc.id)) miniSearch.discard(doc.id);
-            miniSearch.add(doc);
+            if (miniSearch.has(doc.id)) {
+                miniSearch.replace(doc);
+            } else {
+                miniSearch.add(doc);
+            }
             addedCount++;
         }
 
@@ -439,6 +454,65 @@ class BM25Engine {
         }
 
         return addedCount;
+    }
+
+    async rebuildAffectedDocuments(
+        dbId,
+        affectedTerms,
+        dictionary = [],
+    ) {
+        const safeDbId = this._getSafeDbId(dbId);
+        const indexPath = path.join(BM25_ROOT, `${safeDbId}.json`);
+
+        if (!fs.existsSync(indexPath)) {
+            return {
+                collectionId: safeDbId,
+                scanned: 0,
+                matched: 0,
+                rebuilt: 0,
+                missing: true,
+            };
+        }
+
+        const indexData = JSON.parse(fs.readFileSync(indexPath, "utf8"));
+        const storedFields = indexData.storedFields || {};
+        const allDocuments = Object.values(storedFields);
+        const matchedDocuments = findAffectedDocuments(
+            storedFields,
+            affectedTerms,
+        );
+
+        if (matchedDocuments.length === 0) {
+            return {
+                collectionId: safeDbId,
+                scanned: allDocuments.length,
+                matched: 0,
+                rebuilt: 0,
+                missing: false,
+            };
+        }
+
+        const slices = matchedDocuments.map((doc) => ({
+            id: doc.id,
+            index: doc.index ?? doc.id,
+            text: doc.text,
+            tags: doc.tags || [],
+            timestamp: doc.timestamp,
+            batch_id: doc.batch_id,
+            chunk_index: doc.chunk_index,
+            doc_name: doc.doc_name,
+        }));
+        const rebuilt = await this.buildIndexBatch(safeDbId, slices, {
+            dictionary,
+        });
+
+        return {
+            collectionId: safeDbId,
+            scanned: allDocuments.length,
+            matched: matchedDocuments.length,
+            rebuilt,
+            missing: false,
+        };
     }
 
     async upsertDocument(dbId, chunk, dictionary = [], type = "chat") {
@@ -560,8 +634,12 @@ class BM25Engine {
         topK = 3,
         type = "chat",
         ignoreIds = [],
+        ignoreCollectionId = null,
     ) {
         if (!queryText || dbConfigs.length === 0) return [];
+        const normalizedIgnoreIds = normalizeIgnoreIds(ignoreIds);
+        const normalizedIgnoreCollectionId =
+            normalizeCollectionId(ignoreCollectionId);
 
         // ✨ 新增：检索前，把本次检索涉及到的所有词典规则，都教给分词器
         dbConfigs.forEach((config) => this._syncJieba(config.dictionary));
@@ -671,13 +749,22 @@ class BM25Engine {
             });
 
             // 🟢 [新增核心逻辑]：剔除最近 N 楼的切片
-            if (ignoreIds && ignoreIds.length > 0) {
+            if (
+                normalizedIgnoreIds.length > 0 &&
+                shouldApplyIgnoreToCollection(
+                    safeDbId,
+                    normalizedIgnoreCollectionId,
+                )
+            ) {
                 const beforeCount = results.length;
-                results = results.filter(
-                    (res) =>
-                        !ignoreIds.includes(String(res.id)) &&
-                        !ignoreIds.includes(String(res.index)),
-                );
+                results = results.filter((res) => {
+                    const logicalId =
+                        res.index !== undefined ? res.index : res.id;
+                    return !isIgnoredSliceId(
+                        logicalId,
+                        normalizedIgnoreIds,
+                    );
+                });
                 // 打印跳过日志 (只有确实过滤掉了切片才打印，避免刷屏)
                 if (beforeCount > results.length) {
                     console.log(
@@ -780,9 +867,13 @@ class BM25Engine {
         dbConfigs,
         intentType,
         ignoreIds = [],
+        ignoreCollectionId = null,
     ) {
         if (!entities || entities.length === 0 || dbConfigs.length === 0)
             return [];
+        const normalizedIgnoreIds = normalizeIgnoreIds(ignoreIds);
+        const normalizedIgnoreCollectionId =
+            normalizeCollectionId(ignoreCollectionId);
 
         dbConfigs.forEach((config) => this._syncJieba(config.dictionary));
 
@@ -825,13 +916,22 @@ class BM25Engine {
             });
 
             // 🟢 [新增核心逻辑]：剔除最近 N 楼的切片，防止重复回响
-            if (ignoreIds && ignoreIds.length > 0) {
+            if (
+                normalizedIgnoreIds.length > 0 &&
+                shouldApplyIgnoreToCollection(
+                    safeDbId,
+                    normalizedIgnoreCollectionId,
+                )
+            ) {
                 const beforeCount = results.length;
-                results = results.filter(
-                    (res) =>
-                        !ignoreIds.includes(String(res.id)) &&
-                        !ignoreIds.includes(String(res.index)),
-                );
+                results = results.filter((res) => {
+                    const logicalId =
+                        res.index !== undefined ? res.index : res.id;
+                    return !isIgnoredSliceId(
+                        logicalId,
+                        normalizedIgnoreIds,
+                    );
+                });
                 // 打印跳过日志 (只有确实过滤掉了切片才打印，避免刷屏)
                 if (beforeCount > results.length) {
                     console.log(
