@@ -11,6 +11,7 @@ const {
 const { findAffectedDocuments } = require("./dictionary_reindex");
 
 const BM25_ROOT = path.join(__dirname, "data", "bm25_indexes");
+let stopWords;
 
 class BM25Engine {
     constructor() {
@@ -58,7 +59,7 @@ class BM25Engine {
 
         const rawTokens = cut_for_search(text, true);
 
-        const stopWords = new Set([
+        stopWords ??= new Set([
             // === 1. 代词与指代 (极高频，毫无区分度) ===
             "我",
             "你",
@@ -67,7 +68,6 @@ class BM25Engine {
             "它",
             "我们",
             "你们",
-            "他们",
             "他们",
             "它们",
             "自己",
