@@ -1,5 +1,6 @@
 const fs = require("fs");
 const path = require("path");
+const { atomicWrite } = require('./memory_store');
 const MiniSearch = require("minisearch");
 const { add_word, cut_for_search } = require("jieba-wasm");
 const {
@@ -10,7 +11,9 @@ const {
 } = require("./ignore_filter");
 const { findAffectedDocuments } = require("./dictionary_reindex");
 
-const BM25_ROOT = path.join(__dirname, "data", "bm25_indexes");
+const BM25_ROOT = process.env.ANIMA_BM25_ROOT
+    ? path.resolve(process.env.ANIMA_BM25_ROOT)
+    : path.join(__dirname, "data", "bm25_indexes");
 let stopWords;
 
 class BM25Engine {
@@ -20,6 +23,51 @@ class BM25Engine {
         }
         // 内存缓存：dbId -> MiniSearch Instance
         this.activeIndexes = new Map();
+    }
+
+    _persist(id, engine) {
+        try {
+            atomicWrite(path.join(BM25_ROOT, `${id}.json`), JSON.stringify(engine.toJSON()));
+            this.activeIndexes.set(id, engine);
+        } catch (error) {
+            // MiniSearch mutations happen in place. Reload the committed revision on retry.
+            this.activeIndexes.delete(id);
+            throw error;
+        }
+    }
+
+    importIndex(dbId, data) {
+        const id = this._getSafeDbId(dbId);
+        let engine;
+        try {
+            if (!data?.storedFields || Object.keys(data.storedFields).length !== data.documentCount) throw Error('Invalid document count');
+            for (const doc of Object.values(data.storedFields)) {
+                if (!doc || typeof doc.text !== 'string') throw Error('Invalid document');
+                doc._source_db = id;
+            }
+            engine = MiniSearch.loadJSON(JSON.stringify(data), {
+                fields: ['searchableText'], tokenize: this._tokenize,
+                storeFields: ['id', 'text', 'tags', 'timestamp', 'index', 'batch_id', 'chunk_index', 'doc_name', '_source_db'],
+            });
+        } catch (error) {
+            error.status = 400;
+            throw error;
+        }
+        this._persist(id, engine);
+    }
+
+    // A rebuilt BM25 slice can have a different physical ID from the vector item.
+    _discardMatching(engine, selector) {
+        const matches = typeof selector === 'function' ? selector : doc =>
+            Object.entries(selector).some(([field, value]) => value != null && String(doc[field]) === String(value));
+        let removed = 0;
+        for (const doc of Object.values(engine.toJSON().storedFields)) {
+            if (matches(doc) && engine.has(doc.id)) {
+                engine.discard(doc.id);
+                removed++;
+            }
+        }
+        return removed;
     }
 
     _syncJieba(dictionary) {
@@ -241,7 +289,7 @@ class BM25Engine {
 
     // 🛠️ 辅助：解析 ID 用于最终排序
     _parseId(indexStr) {
-        const parts = (indexStr || "0_0").split("_");
+        const parts = String(indexStr ?? "0_0").split("_");
         return {
             batch: parseInt(parts[0] || 0),
             slice: parseInt(parts[1] || 0),
@@ -328,9 +376,7 @@ class BM25Engine {
 
         const safeDbId = this._getSafeDbId(dbId); // 🟢 统一清洗
         // 存入内存与本地盘 (都用 safeDbId)
-        this.activeIndexes.set(safeDbId, miniSearch);
-        const indexPath = path.join(BM25_ROOT, `${safeDbId}.json`);
-        fs.writeFileSync(indexPath, JSON.stringify(miniSearch.toJSON()));
+        this._persist(safeDbId, miniSearch);
 
         console.log(
             `[Anima BM25] 📚 构建索引成功: ${safeDbId} | 条目数: ${documents.length}`,
@@ -391,8 +437,19 @@ class BM25Engine {
         let addedCount = 0;
         const dictionary = bm25Config?.dictionary || [];
 
-        // 3. 内存中批量分词与索引构建
+        // Coalesce repeated logical IDs before touching the live index. A slice rebuilt
+        // without a vector UUID must also replace any previous UUID-backed version.
+        const latest = new Map();
+        const indices = new Set();
         for (const slice of slices) {
+            if (typeof slice?.text !== 'string' || !slice.text.trim() || (slice.id == null && slice.index == null)) {
+                throw new Error('Invalid BM25 slice');
+            }
+            if (slice.index != null) indices.add(String(slice.index));
+            latest.set(slice.index == null ? `id:${slice.id}` : `index:${slice.index}`, slice);
+        }
+        if (indices.size) this._discardMatching(miniSearch, doc => doc.index != null && indices.has(String(doc.index)));
+        for (const slice of latest.values()) {
             // ⚠️ 修复：把单条插入的词典判断逻辑补回来！
             let searchableParts = [slice.text];
             let finalTags = [];
@@ -447,7 +504,7 @@ class BM25Engine {
 
         // 4. 仅在此刻执行唯一一次硬盘写入
         if (addedCount > 0) {
-            fs.writeFileSync(indexPath, JSON.stringify(miniSearch.toJSON()));
+            this._persist(safeDbId, miniSearch);
             console.log(
                 `[Anima BM25] ⚡ 批量增量写入成功: ${safeDbId} | 共 ${addedCount} 条切片`,
             );
@@ -606,7 +663,9 @@ class BM25Engine {
             searchableText: searchableParts.join(" "),
         };
 
-        // 3. 覆盖或新增 (如果 id 已存在会自动替换，防止重复)
+        if (type === 'chat' && document.index != null) {
+            this._discardMatching(miniSearch, { index: document.index });
+        }
         if (miniSearch.has(document.id)) {
             miniSearch.replace(document);
         } else {
@@ -614,7 +673,7 @@ class BM25Engine {
         }
 
         // 4. 保存到本地磁盘
-        fs.writeFileSync(indexPath, JSON.stringify(miniSearch.toJSON()));
+        this._persist(safeDbId, miniSearch);
         console.log(
             `[Anima BM25] 📝 增量写入成功: ${dbId} | Index: ${chunk.index}`,
         );
@@ -757,13 +816,11 @@ class BM25Engine {
                 )
             ) {
                 const beforeCount = results.length;
+                const ignoreIdSet = new Set(normalizedIgnoreIds);
                 results = results.filter((res) => {
                     const logicalId =
                         res.index !== undefined ? res.index : res.id;
-                    return !isIgnoredSliceId(
-                        logicalId,
-                        normalizedIgnoreIds,
-                    );
+                    return !isIgnoredSliceId(logicalId, ignoreIdSet);
                 });
                 // 打印跳过日志 (只有确实过滤掉了切片才打印，避免刷屏)
                 if (beforeCount > results.length) {
@@ -924,13 +981,11 @@ class BM25Engine {
                 )
             ) {
                 const beforeCount = results.length;
+                const ignoreIdSet = new Set(normalizedIgnoreIds);
                 results = results.filter((res) => {
                     const logicalId =
                         res.index !== undefined ? res.index : res.id;
-                    return !isIgnoredSliceId(
-                        logicalId,
-                        normalizedIgnoreIds,
-                    );
+                    return !isIgnoredSliceId(logicalId, ignoreIdSet);
                 });
                 // 打印跳过日志 (只有确实过滤掉了切片才打印，避免刷屏)
                 if (beforeCount > results.length) {
@@ -1020,8 +1075,8 @@ class BM25Engine {
     /**
      * 🧠 核心 4：通过 ID 批量/单条删除 BM25 数据
      */
-    async deleteDocuments(dbId, ids = []) {
-        if (!ids || ids.length === 0) return;
+    async deleteDocuments(dbId, ids = [], selector = null) {
+        if (!ids.length && !selector) return;
 
         const safeDbId = this._getSafeDbId(dbId); // 🟢 统一清洗
         let miniSearch = this.activeIndexes.get(safeDbId);
@@ -1049,7 +1104,7 @@ class BM25Engine {
             this.activeIndexes.set(safeDbId, miniSearch);
         }
 
-        let changed = false;
+        let changed = selector && this._discardMatching(miniSearch, selector);
         for (const id of ids) {
             // minisearch 提供了 discard 方法，可以安全地通过 ID 删除文档
             if (miniSearch.has(id)) {
@@ -1060,7 +1115,7 @@ class BM25Engine {
 
         // 只有发生实际删除才写入硬盘，减少 IO
         if (changed) {
-            fs.writeFileSync(indexPath, JSON.stringify(miniSearch.toJSON()));
+            this._persist(safeDbId, miniSearch);
             console.log(
                 `[Anima BM25] 🗑️ 成功同步删除 ${dbId} 中的 ${ids.length} 条记录`,
             );

@@ -1,8 +1,9 @@
-const { ProxyAgent } = require("undici");
 const path = require("path");
 const fs = require("fs");
 const yaml = require("js-yaml");
-const { LocalIndex } = require("vectra");
+const { getLocalIndex } = require("./lazy_vectra");
+const { normalizeCollectionId } = require("./ignore_filter");
+const { atomicWrite, stageVectors, createQueue, cacheEmbeddings } = require("./memory_store");
 const AdmZip = require("adm-zip");
 const bm25Engine = require("./bm25_engine");
 const {
@@ -12,6 +13,10 @@ const {
 const {
     getDictionaryAffectedTerms,
 } = require("./dictionary_reindex");
+const {
+    readResponseText,
+    readResponseJson,
+} = require("./response_decoder");
 
 let stProxyConfig = {
     enabled: false,
@@ -40,31 +45,22 @@ if (typeof global.fetch === "undefined") {
     );
 }
 
+// undici is only needed by the proxy-forward route, so keep it out of startup.
+let undiciModule = null;
+function getUndici() {
+    if (!undiciModule) {
+        undiciModule = require("undici");
+    }
+    return undiciModule;
+}
+
 const VECTOR_ROOT = path.join(__dirname, "vectors");
 const SESSION_ROOT = path.join(__dirname, "data", "sessions");
 const activeIndexes = new Map();
-const writeQueues = new Map();
+const runInQueue = createQueue();
+const runSession = createQueue();
+const getQueryEmbedding = cacheEmbeddings(getEmbedding);
 const loadingPromises = new Map();
-const SPECIAL_TAGS = [
-    "Halloween",
-    "Christmas",
-    "Birthday",
-    "Anniversary",
-    "New Year",
-    "Valentine",
-    "Travel",
-    "Period",
-    "Sick",
-];
-
-let index;
-
-// 🛠️ 配置：请填入你的 4096 维模型 API (DeepSeek/OpenAI等)
-const EMBEDDING_CONFIG = {
-    apiKey: "sk-xxxxxx",
-    baseUrl: "https://api.openai.com/v1",
-    model: "text-embedding-3-large",
-};
 
 // 🟢 [新增] 智能文本切片工具
 function chunkText(text, strategy) {
@@ -136,12 +132,14 @@ async function loadSession(sessionId) {
 
         // 🟢 使用异步 fs.promises
         const data = await fs.promises.readFile(filePath, "utf-8");
-        return JSON.parse(data) || { memories: [] };
+        const session = JSON.parse(data);
+        if (!session?.memories || typeof session.memories !== 'object') throw Error('Invalid session data');
+        return session;
     } catch (e) {
         console.warn(
             `[Anima Session] Load failed for ${sessionId}: ${e.message}`,
         );
-        return { memories: [] };
+        return { memories: {}, readFailed: true };
     }
 }
 
@@ -159,12 +157,7 @@ async function saveSession(sessionId, data) {
         }
 
         const filePath = path.join(SESSION_ROOT, `${safeId}.json`);
-        // 🟢 使用异步 fs.promises
-        await fs.promises.writeFile(
-            filePath,
-            JSON.stringify(data, null, 2),
-            "utf-8",
-        );
+        atomicWrite(filePath, JSON.stringify(data));
     } catch (e) {
         console.error(
             `[Anima Session] Save failed for ${sessionId}: ${e.message}`,
@@ -173,6 +166,10 @@ async function saveSession(sessionId, data) {
 }
 
 // ✅ [修改版] 核心回响逻辑 (含日志增强 + 存储瘦身 + 前端日志返回)
+function chatSliceKey(item) {
+    return JSON.stringify([normalizeCollectionId(item.source ?? item._source_db), String(item.index ?? item.id)]);
+}
+
 function processEchoLogic(
     currentResults,
     globalTop50,
@@ -208,25 +205,21 @@ function processEchoLogic(
     const echoItems = [];
     const nextMemories = {};
     let remainingSlots = Math.max(0, maxTotalLimit - currentResults.length);
-    const currentIds = new Set(currentResults.map((r) => r.item.id));
-    const globalIds = new Set(globalTop50.map((r) => r.item.id));
+    const keyOf = result => JSON.stringify([normalizeCollectionId(result._source_collection ?? result.source), result.item.id]);
+    const currentIds = new Set(currentResults.map(keyOf));
+    const globalIds = new Set(globalTop50.map(keyOf));
+    const fresh = new Map([...globalTop50, ...currentResults].map(result => [keyOf(result), result]));
 
-    const freshScoreMap = new Map();
-    currentResults.forEach((r) => freshScoreMap.set(r.item.id, r.score));
-    globalTop50.forEach((r) => {
-        if (!freshScoreMap.has(r.item.id))
-            freshScoreMap.set(r.item.id, r.score);
-    });
-
-    // --- 1. 处理旧记忆 ---
+    // Only use current indexed content, even when an import preserved an old UUID.
     Object.values(lastMemories).forEach((memory) => {
-        const memId = memory.item.id;
-        const indexStr = memory.item.metadata?.index || "unknown";
-
-        // 🟢 [核心修改]：优先从地图里拿最新分数，没有才用上一轮的旧分数
-        const currentScore = freshScoreMap.has(memId)
-            ? freshScoreMap.get(memId)
-            : memory.score || 0;
+        const memId = keyOf(memory);
+        const match = fresh.get(memId);
+        if (match) {
+            const { vector, ...item } = match.item;
+            memory.item = item;
+        }
+        const indexStr = memory.item.metadata?.index ?? "unknown";
+        const currentScore = match?.score ?? memory.score ?? 0;
 
         const metaData = {
             score: currentScore, // ✅ 使用最新分数展示
@@ -310,7 +303,7 @@ function processEchoLogic(
 
     // --- 2. 注册新记忆 ---
     currentResults.forEach((res) => {
-        const resId = res.item.id;
+        const resId = keyOf(res);
         const indexStr = res.item.metadata?.index || "unknown";
 
         if (!nextMemories[resId]) {
@@ -348,16 +341,14 @@ function processEchoLogic(
 // 辅助：获取向量
 async function getEmbedding(text, config) {
     if (!config || !config.key) throw new Error("API Key missing");
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
     try {
         const fetchUrl = `${config.url.replace(/\/+$/, "")}/embeddings`;
 
         console.log(
             `[Anima Debug] Embedding Request -> URL: ${fetchUrl}, Model: ${config.model}`,
         );
-
-        // 🟢 新增：15秒硬性超时控制 (防止 Node.js 原生 fetch 无限挂起)
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 15000);
 
         const response = await fetch(fetchUrl, {
             method: "POST",
@@ -371,8 +362,6 @@ async function getEmbedding(text, config) {
             }),
             signal: controller.signal, // 🟢 绑定超时中断信号
         });
-
-        clearTimeout(timeoutId); // 🟢 拿到响应后，立刻清除定时器
 
         if (!response.ok) {
             const errText = await response.text();
@@ -413,12 +402,11 @@ async function getEmbedding(text, config) {
             );
         }
 
-        // 🛡️ 校验内部是否真的有 embedding 字段
-        if (!data.data[0].embedding) {
-            throw new Error("向量 API 返回了数据，但未找到 embedding 字段。");
+        const embedding = data.data[0]?.embedding;
+        if (!Array.isArray(embedding) || !embedding.length || !embedding.every(Number.isFinite) || !embedding.some(x => x !== 0)) {
+            throw new Error("向量 API 返回了无效向量");
         }
-
-        return data.data[0].embedding;
+        return embedding;
     } catch (error) {
         // 🟢 新增：精准拦截超时错误，转化为明确的文字报错
         if (error.name === "AbortError") {
@@ -435,6 +423,8 @@ async function getEmbedding(text, config) {
             error.cause || error,
         );
         throw error;
+    } finally {
+        clearTimeout(timeoutId);
     }
 }
 
@@ -469,8 +459,6 @@ async function fetchRerank(query, documents, config) {
             signal: controller.signal,
         });
 
-        clearTimeout(timeoutId);
-
         if (!response.ok) {
             throw new Error(`HTTP Error ${response.status}`);
         }
@@ -479,25 +467,13 @@ async function fetchRerank(query, documents, config) {
         // 确保返回的是按相关度从高到低排序的结果
         return data.results || [];
     } catch (error) {
-        clearTimeout(timeoutId);
         if (error.name === "AbortError") {
             throw new Error(`Rerank 请求超时 (${timeoutSeconds}s)`);
         }
         throw error;
+    } finally {
+        clearTimeout(timeoutId);
     }
-}
-
-async function runInQueue(collectionId, task) {
-    if (!writeQueues.has(collectionId)) {
-        writeQueues.set(collectionId, Promise.resolve());
-    }
-    // 将任务追加到该 ID 的 Promise 链末尾
-    const taskPromise = writeQueues.get(collectionId).then(() => task());
-    writeQueues.set(
-        collectionId,
-        taskPromise.catch(() => {}),
-    ); // 忽略错误防止阻塞队列
-    return taskPromise;
 }
 
 // 🆕 新增：动态获取/创建 Index 实例的辅助函数
@@ -505,13 +481,14 @@ async function runInQueue(collectionId, task) {
 async function getIndex(collectionId, allowCreate = true) {
     if (!collectionId) throw new Error("Collection ID is required");
 
-    const safeName = collectionId.replace(
-        /[^a-zA-Z0-9@\-\._\u4e00-\u9fa5]/g,
-        "_",
-    );
-
+    const safeName = normalizeCollectionId(collectionId);
+    if (safeName === '.' || safeName === '..') throw Error('Invalid collection ID');
     if (activeIndexes.has(safeName)) return activeIndexes.get(safeName);
-    if (loadingPromises.has(safeName)) return loadingPromises.get(safeName);
+    if (loadingPromises.has(safeName)) {
+        const loaded = await loadingPromises.get(safeName);
+        if (loaded || !allowCreate) return loaded;
+        return getIndex(safeName, true);
+    }
 
     const loadTask = (async () => {
         const collectionPath = path.join(VECTOR_ROOT, safeName);
@@ -529,13 +506,10 @@ async function getIndex(collectionId, allowCreate = true) {
         if (!fs.existsSync(collectionPath))
             fs.mkdirSync(collectionPath, { recursive: true });
 
-        const indexInstance = new LocalIndex(collectionPath);
+        const indexInstance = new (getLocalIndex())(collectionPath);
 
-        // 注意：isIndexCreated 会检查 index.json
-        // 如果不允许创建，但在上面的 existsSync通过了（说明有文件夹但可能没json），
-        // 这里 LocalIndex 可能会尝试创建 json。
-        // 为了最严格的控制，可以在这里再加一层判断，但通常 vectra 的行为是安全的。
         if (!(await indexInstance.isIndexCreated())) {
+            if (!allowCreate) return null;
             await indexInstance.createIndex({
                 version: 1,
                 metadata_config: { indexed: ["tags", "index", "batch_id"] },
@@ -1219,7 +1193,7 @@ async function performDynamicStrategy(indices, vector, config, ignoreIds = []) {
         }
 
         const parseId = (str) => {
-            const parts = (str || "0_0").split("_");
+            const parts = String(str ?? '0_0').split('_');
             return {
                 batch: parseInt(parts[0] || 0),
                 slice: parseInt(parts[1] || 0),
@@ -1332,120 +1306,21 @@ async function init(router) {
                 const vector = await getEmbedding(text, apiConfig);
                 const targetIndex = await getIndex(collectionId);
 
-                // =========================================================
-                // 🧹 步骤 0: 写入前自检，清理旧的同名 Index (防重复核心)
-                // =========================================================
-                if (index !== undefined && index !== null) {
-                    const allItems = await targetIndex.listItems();
-
-                    // 1. 找出旧的同名切片
-                    const duplicates = allItems.filter(
-                        (item) =>
-                            item.metadata &&
-                            String(item.metadata.index) === String(index),
-                    );
-
-                    if (duplicates.length > 0) {
-                        console.log(
-                            `[Anima RAG] 🔄 更新检测: 发现 Index ${index} 的旧版本 ${duplicates.length} 个，正在覆盖...`,
-                        );
-
-                        // 2. 构建删除计划
-                        const safeName = collectionId.replace(
-                            /[^a-zA-Z0-9@\-\._\u4e00-\u9fa5]/g,
-                            "_",
-                        );
-                        const collectionPath = path.join(VECTOR_ROOT, safeName);
-
-                        const deletionPlan = duplicates.map((item) => ({
-                            id: item.id,
-                            filePath: item.metadataFile
-                                ? path.join(collectionPath, item.metadataFile)
-                                : null,
-                        }));
-
-                        // 3. 执行物理 + 逻辑删除
-                        const idsToDeleteFromBm25 = [];
-                        for (const plan of deletionPlan) {
-                            try {
-                                await targetIndex.deleteItem(plan.id); // 删向量索引
-                                idsToDeleteFromBm25.push(plan.id); // 🟢 记录旧 ID
-
-                                if (
-                                    plan.filePath &&
-                                    fs.existsSync(plan.filePath)
-                                ) {
-                                    fs.unlinkSync(plan.filePath); // 删文件
-                                }
-                            } catch (e) {
-                                console.warn(
-                                    `[Anima] 覆盖清理旧文件失败: ${e.message}`,
-                                );
-                            }
-                        }
-
-                        // 🟢 新增：把旧数据的幽灵从 BM25 引擎中彻底抹除
-                        if (
-                            idsToDeleteFromBm25.length > 0 &&
-                            bm25Config &&
-                            bm25Config.enabled
-                        ) {
-                            try {
-                                await bm25Engine.deleteDocuments(
-                                    collectionId,
-                                    idsToDeleteFromBm25,
-                                );
-                            } catch (bm25DelErr) {
-                                console.error(
-                                    `[Anima BM25] 清理旧幽灵数据失败:`,
-                                    bm25DelErr,
-                                );
-                            }
-                        }
+                const id = normalizeCollectionId(collectionId);
+                const items = await targetIndex.listItems();
+                const removed = index == null ? [] : items.filter(item =>
+                    String(item.metadata?.index) === String(index));
+                const storedIndex = index === 0 ? '0' : index;
+                const metadata = { text, tags, timestamp: safeTimestamp, index: storedIndex, batch_id: safeBatchId === 0 ? '0' : safeBatchId };
+                const { added } = await stageVectors(targetIndex, removed, [{ vector, metadata }], async ([item]) => {
+                    if (bm25Config?.enabled) {
+                        await bm25Engine.upsertDocument(id, { ...metadata, id: item.id }, bm25Config.dictionary || [], "chat");
+                    } else if (index != null) {
+                        await bm25Engine.deleteDocuments(id, removed.map(r => r.id), { index });
                     }
-                }
-
-                // =========================================================
-                // 📝 步骤 1: 插入新版本
-                // =========================================================
-                const newItem = await targetIndex.insertItem({
-                    vector: vector,
-                    metadata: {
-                        text,
-                        tags,
-                        timestamp: safeTimestamp,
-                        index,
-                        batch_id: safeBatchId,
-                    },
                 });
-
-                console.log(
-                    `[Anima RAG] ✅ 写入成功 | Batch: ${safeBatchId} | Index: ${index}`,
-                );
-                if (bm25Config && bm25Config.enabled) {
-                    try {
-                        const dict = bm25Config.dictionary || [];
-
-                        await bm25Engine.upsertDocument(
-                            collectionId,
-                            {
-                                id: newItem.id, // 使用和向量库相同的 ID，方便以后对照
-                                text,
-                                tags,
-                                timestamp: safeTimestamp,
-                                index,
-                                batch_id: safeBatchId,
-                            },
-                            dict,
-                            "chat",
-                        );
-                    } catch (bm25Err) {
-                        console.error(`[Anima BM25] ❌ 同步写入失败:`, bm25Err);
-                        // 注意：BM25 写入失败不应该阻塞响应，仅打印日志
-                    }
-                }
-
-                res.json({ success: true, vectorId: newItem.id });
+                activeIndexes.delete(id);
+                res.json({ success: true, vectorId: added[0].id });
             });
         } catch (err) {
             console.error("[Anima RAG Insert Error]", err);
@@ -1518,26 +1393,8 @@ async function init(router) {
         );
 
         try {
-            await runInQueue(collectionId, async () => {
-                let cleanIndex = null;
-
-                // 🌟 3. 如果开启了向量，才去清空旧库并准备实例
-                if (writeVector) {
-                    const targetIndex = await getIndex(collectionId, true);
-                    const stats = await targetIndex.listItems();
-                    if (stats.length > 0) {
-                        console.log(`[Anima KB] 发现旧向量数据，正在重建库...`);
-                        const folderPath = path.join(VECTOR_ROOT, collectionId);
-                        if (fs.existsSync(folderPath)) {
-                            fs.rmSync(folderPath, {
-                                recursive: true,
-                                force: true,
-                            });
-                            activeIndexes.delete(collectionId);
-                        }
-                    }
-                    cleanIndex = await getIndex(collectionId, true);
-                }
+            const count = await runInQueue(collectionId, async () => {
+                const additions = [];
 
                 // 4. 切片
                 const chunks = chunkText(fileContent, {
@@ -1548,80 +1405,25 @@ async function init(router) {
                 console.log(
                     `[Anima KB] 切片完成，共 ${chunks.length} 个片段。开始处理...`,
                 );
+                if (!chunks.length) throw new Error('No usable knowledge chunks');
                 const bm25Chunks = [];
-
-                // 5. 循环处理切片
-                for (let i = 0; i < chunks.length; i++) {
-                    const chunkText = chunks[i];
-
-                    // 🌟 默认生成一个随机 ID (如果不开向量库，BM25 依然需要 ID 才能运作)
-                    let documentId = `chunk_${i}_${Date.now()}`;
-
-                    // 🌟 如果开启了向量化，调用模型 API
-                    if (writeVector) {
-                        try {
-                            const vector = await getEmbedding(
-                                chunkText,
-                                apiConfig,
-                            );
-                            const insertedItem = await cleanIndex.insertItem({
-                                vector: vector,
-                                metadata: {
-                                    text: chunkText,
-                                    doc_name: fileName,
-                                    source_type: "knowledge",
-                                    chunk_index: i,
-                                    timestamp: Date.now(),
-                                },
-                            });
-                            // 替换为真实的向量库 UUID
-                            documentId = insertedItem.id;
-
-                            if ((i + 1) % 10 === 0)
-                                console.log(
-                                    `[Anima KB] 向量化进度: ${i + 1}/${chunks.length}`,
-                                );
-                        } catch (err) {
-                            console.error(
-                                `[Anima KB] 片段 ${i} 向量化失败:`,
-                                err.message,
-                            );
-                        }
-                    }
-
-                    // 无论是否生成了向量，都把文本和确定的 ID 存起来给 BM25 备用
-                    bm25Chunks.push({
-                        id: documentId,
-                        text: chunkText,
-                        chunk_index: i,
-                        doc_name: fileName,
-                        timestamp: Date.now(),
-                    });
+                for (const [i, text] of chunks.entries()) {
+                    const metadata = { text, doc_name: fileName, source_type: 'knowledge', chunk_index: i, timestamp: Date.now() };
+                    if (writeVector) additions.push({ vector: await getEmbedding(text, apiConfig), metadata });
+                    bm25Chunks.push({ ...metadata, id: `chunk_${i}` });
                 }
-
-                // 6. 如果开启了 BM25，执行 BM25 构建
-                if (bm25Config && bm25Config.enabled && bm25Chunks.length > 0) {
-                    try {
-                        const dict = bm25Config.dictionary || [];
-                        // 覆盖原有的 BM25 库
-                        await bm25Engine.deleteIndex(collectionId);
-                        await bm25Engine.buildIndex(
-                            collectionId,
-                            bm25Chunks,
-                            dict,
-                            "kb",
-                        );
-                        console.log(`[Anima KB] BM25 索引构建完成！`);
-                    } catch (bm25Err) {
-                        console.error(
-                            `[Anima KB BM25] ❌ 构建索引失败:`,
-                            bm25Err,
-                        );
-                    }
-                }
+                const target = writeVector ? await getIndex(collectionId) : null;
+                const previous = target ? await target.listItems() : [];
+                await stageVectors(target, previous, additions, async added => {
+                    if (!bm25Config?.enabled) return;
+                    added.forEach((item, i) => { bm25Chunks[i].id = item.id; });
+                    await bm25Engine.buildIndex(collectionId, bm25Chunks, bm25Config.dictionary || [], 'kb');
+                });
+                if (writeVector) activeIndexes.delete(collectionId);
+                return chunks.length;
             });
 
-            res.json({ success: true, collectionId: collectionId, count: 0 });
+            res.json({ success: true, collectionId, count });
         } catch (err) {
             console.error("[Anima KB Error]", err);
             res.status(500).send(err.message);
@@ -1707,20 +1509,13 @@ async function init(router) {
                 /[^a-zA-Z0-9@\-\._\u4e00-\u9fa5]/g,
                 "_",
             );
-            const bm25Root = path.join(__dirname, "data", "bm25_indexes");
-
-            if (!fs.existsSync(bm25Root)) {
-                fs.mkdirSync(bm25Root, { recursive: true });
-            }
-
-            const filePath = path.join(bm25Root, `${safeName}.json`);
-            fs.writeFileSync(filePath, JSON.stringify(data));
+            await runInQueue(safeName, () => bm25Engine.importIndex(safeName, data));
 
             console.log(`[Anima BM25] 📥 成功导入库: ${safeName}`);
             res.json({ success: true });
         } catch (e) {
             console.error(`[Anima BM25] 导入库失败: ${e.message}`);
-            res.status(500).json({ success: false, message: e.message });
+            res.status(e.status === 400 ? 400 : 500).json({ success: false, message: e.message });
         }
     });
 
@@ -1735,7 +1530,7 @@ async function init(router) {
                 "_",
             );
             // 直接调用你写好的 bm25Engine 物理删除引擎
-            await bm25Engine.deleteIndex(safeName);
+            await runInQueue(safeName, () => bm25Engine.deleteIndex(safeName));
             res.json({ success: true });
         } catch (e) {
             console.error(`[Anima BM25] 删除库失败: ${e.message}`);
@@ -1781,67 +1576,17 @@ async function init(router) {
                     throw new Error("BM25 库中未检测到存储的文本内容");
                 }
 
-                // 2. 初始化目标向量库 (如果旧库有残留碎片，先安全清空)
-                const targetIndex = await getIndex(safeName, true);
-                const existingStats = await targetIndex.listItems();
-                if (existingStats.length > 0) {
-                    const folderPath = path.join(VECTOR_ROOT, safeName);
-                    if (fs.existsSync(folderPath)) {
-                        fs.rmSync(folderPath, { recursive: true, force: true });
-                        activeIndexes.delete(safeName);
-                    }
-                }
-
-                // 获取彻底纯净的向量库实例
-                const cleanIndex = await getIndex(safeName, true);
-
-                let successCount = 0;
-                let failCount = 0;
-
-                // 3. 循环遍历提取的文本，请求 API 生成向量
+                const additions = [];
                 for (const doc of allDocs) {
-                    if (!doc.text) continue;
-                    try {
-                        const vector = await getEmbedding(doc.text, apiConfig);
-
-                        // 插入向量库，完美继承当初在 BM25 记录的所有切片特征
-                        await cleanIndex.insertItem({
-                            vector: vector,
-                            metadata: {
-                                text: doc.text,
-                                doc_name: doc.doc_name || "recovered_from_bm25",
-                                source_type: "knowledge",
-                                chunk_index: doc.chunk_index || 0,
-                                timestamp: doc.timestamp || Date.now(),
-                                tags: doc.tags || [],
-                                index: doc.index,
-                                batch_id: doc.batch_id,
-                            },
-                        });
-
-                        successCount++;
-                        // 终端每10条打印一次进度
-                        if (successCount % 10 === 0) {
-                            console.log(
-                                `[Anima RAG] 逆向向量化进度: ${successCount}/${allDocs.length}`,
-                            );
-                        }
-                    } catch (err) {
-                        console.error(
-                            `[Anima RAG] 逆向向量化失败 (${doc.id}): ${err.message}`,
-                        );
-                        failCount++;
-                    }
+                    if (!doc.text) throw new Error('Cannot rebuild a document without text');
+                    const { id, _source_db, ...metadata } = doc;
+                    const vector = await getEmbedding(doc.text, apiConfig);
+                    additions.push({ id, vector, metadata });
                 }
-
-                console.log(
-                    `[Anima RAG] ✅ 逆向重构向量库完成. 成功: ${successCount}, 失败: ${failCount}`,
-                );
-                res.json({
-                    success: true,
-                    count: successCount,
-                    failed: failCount,
-                });
+                const targetIndex = await getIndex(safeName, true);
+                await stageVectors(targetIndex, await targetIndex.listItems(), additions);
+                activeIndexes.delete(safeName);
+                res.json({ success: true, count: additions.length, failed: 0 });
             });
         } catch (err) {
             console.error(`[Anima RAG] 逆向重构失败: ${err.message}`);
@@ -1958,19 +1703,9 @@ async function init(router) {
                     }
                 }
 
-                // 3. 🛡️ 核心保障：物理删除旧的 BM25 库（绝对防重复！）
-                await bm25Engine.deleteIndex(safeName);
-
-                // 4. 重新构建全新的 BM25 库
-                if (bm25Chunks.length > 0) {
-                    const dict = bm25Config?.dictionary || [];
-                    await bm25Engine.buildIndex(
-                        safeName,
-                        bm25Chunks,
-                        dict,
-                        "chat",
-                    );
-                }
+                // buildIndex publishes atomically. Keep the old library until it succeeds.
+                if (!bm25Chunks.length) throw new Error('No usable BM25 documents');
+                await bm25Engine.buildIndex(safeName, bm25Chunks, bm25Config?.dictionary || [], 'chat');
 
                 console.log(
                     `[Anima BM25] ✅ 库 ${safeName} 重建完毕，共写入 ${bm25Chunks.length} 条数据`,
@@ -2009,32 +1744,14 @@ async function init(router) {
                 "_",
             );
 
-            // 尝试去向量库中找原有的 document ID (防止和向量库ID脱节)，如果没有向量库，就兜底使用 index 作为 ID
-            let documentId = `slice_${index}`;
-            try {
-                const targetIndex = await getIndex(safeName, false);
-                if (targetIndex) {
-                    const allItems = await targetIndex.listItems();
-                    const target = allItems.find(
-                        (item) =>
-                            item.metadata &&
-                            String(item.metadata.index) === String(index),
-                    );
-                    if (target) documentId = target.id;
-                }
-            } catch (e) {
-                // 忽略：向量库可能还没创建，BM25 允许独立运行
-            }
-
-            const dict = bm25Config.dictionary || [];
-
-            // 呼叫底层的 BM25 引擎进行写入
-            await bm25Engine.upsertDocument(
-                safeName,
-                { id: documentId, text, tags, timestamp, index, batch_id },
-                dict,
-                "chat",
-            );
+            await runInQueue(safeName, async () => {
+                const target = await getIndex(safeName, false);
+                const items = target ? await target.listItems() : [];
+                const match = items.find(item => String(item.metadata?.index) === String(index));
+                await bm25Engine.upsertDocument(safeName, {
+                    id: match?.id ?? `slice_${index}`, text, tags, timestamp, index, batch_id,
+                }, bm25Config?.dictionary || [], 'chat');
+            });
 
             res.json({ success: true });
         } catch (err) {
@@ -2052,11 +1769,8 @@ async function init(router) {
                 return res.json({ success: false, message: "切片数组为空" });
             }
 
-            const addedCount = await bm25Engine.buildIndexBatch(
-                collectionId,
-                slices,
-                bm25Config,
-            );
+            const addedCount = await runInQueue(collectionId, () =>
+                bm25Engine.buildIndexBatch(collectionId, slices, bm25Config));
 
             res.json({ success: true, count: addedCount });
         } catch (e) {
@@ -2254,6 +1968,14 @@ async function init(router) {
     // 🔍 改造后的查询接口 (支持并行双轨检索)
     // ==========================================
     router.post("/query", async (req, res) => {
+        const { sessionId } = req.body;
+        if (!sessionId) return queryMemory(req, res);
+        return runSession(sessionId, () => queryMemory(req, res)).catch(error => {
+            if (!res.headersSent) res.status(400).json({ success: false, message: error.message });
+        });
+    });
+
+    async function queryMemory(req, res) {
         try {
             const {
                 searchText,
@@ -2283,24 +2005,25 @@ async function init(router) {
 
             // 2. 向量化
             if (!searchText && !bm25SearchText)
-                return res.json({ chat_results: [], kb_results: [] });
+                return res.json({ chat_results: [], kb_results: [], vector_chat_results: [], vector_kb_results: [],
+                    bm25_chat_results: [], bm25_kb_results: [], merged_chat_results: [], merged_kb_results: [], _debug_logs: [] });
 
             // 兜底：如果向量检索词为空，则 vector 为 null，防止 getEmbedding 报错
             let vector = null;
             if (searchText) {
-                vector = await getEmbedding(searchText, apiConfig);
+                vector = await getQueryEmbedding(searchText, apiConfig);
             }
 
             // ============================================================
             // 🧠 [新增] 会话状态预处理 (GC vs Resurrection)
             // ============================================================
             // 🛠️ 修复点：初始化为对象 {} 而不是数组 []，避免类型冲突
-            let sessionData = { memories: {} };
             let lastMemories = {};
+            let echoEnabled = Boolean(vector && sessionId && chatContext.ids?.length);
 
-            if (sessionId) {
-                // 读取 Session
+            if (echoEnabled) {
                 const loaded = await loadSession(sessionId);
+                if (loaded.readFailed) echoEnabled = false;
                 // 确保 memories 存在，且如果是数组(旧数据)要转为对象，如果是对象则直接用
                 if (Array.isArray(loaded.memories)) {
                     // 兼容旧数据的兜底逻辑：把数组转为 ID Map
@@ -2345,9 +2068,6 @@ async function init(router) {
                         lastMemories = livingMemories;
                     }
                 }
-
-                // 🛠️ 修复点：赋值回 sessionData，此时类型匹配了 (都是对象)
-                sessionData.memories = lastMemories;
             }
 
             // 3. 定义并行任务
@@ -2440,6 +2160,7 @@ async function init(router) {
 
             // --- 任务 B: 知识库检索 ---
             const kbTask = async () => {
+                if (!vector) return [];
                 const targetIds = Array.isArray(kbContext.ids)
                     ? kbContext.ids.filter((id) => id)
                     : [];
@@ -2690,7 +2411,7 @@ async function init(router) {
                 // 🌟 合并并去重
                 const mergedMap = new Map();
                 [...intentResults, ...standardResults].forEach((item) => {
-                    const uniqueKey = item.index || item.id;
+                    const uniqueKey = chatSliceKey(item);
                     if (!mergedMap.has(uniqueKey)) {
                         mergedMap.set(uniqueKey, item);
                     }
@@ -2891,35 +2612,12 @@ async function init(router) {
             // ============================================================
             let finalChatResults = chatRaw || [];
 
-            if (sessionId && chatContext.ids && chatContext.ids.length > 0) {
+            if (echoEnabled) {
                 try {
                     console.log(
                         `[Anima Echo] 🧠 启动回响处理... Session: ${sessionId}`,
                     );
 
-                    // 🛠️ 修复点：直接使用预处理好的 lastMemories (含复活/GC后的状态)
-                    // 不要再调用 loadSession 了
-
-                    // 获取全局校验池
-                    /* 
-                    const targetIds = chatContext.ids.filter((id) => id);
-                    const rawIndices = await Promise.all(
-                        targetIds.map((id) =>
-                            getIndex(id, false).catch(() => null),
-                        ),
-                    );
-                    const uniqueIndices = [...new Set(rawIndices)].filter(
-                        (i) => i !== null,
-                    );
-
-                    const globalTop50 = await queryMultiIndices(
-                        uniqueIndices,
-                        vector,
-                        50,
-                        null,
-                        "EchoValidator",
-                    );
-                    */
                     const globalTop50 = chatRaw["_echo_pool"] || [];
 
                     console.log(
@@ -3021,7 +2719,7 @@ async function init(router) {
 
                     // 2. Index (Batch_Slice)
                     const parseId = (str) => {
-                        const parts = (str || "0_0").split("_");
+                        const parts = String(str ?? '0_0').split('_');
                         return {
                             batch: parseInt(parts[0] || 0),
                             slice: parseInt(parts[1] || 0),
@@ -3042,6 +2740,7 @@ async function init(router) {
             const formatResults = (rawList) => {
                 if (!rawList) return [];
                 return rawList.map((r) => ({
+                    id: r.item.id,
                     text: r.item.metadata.text,
                     tags: r.item.metadata.tags,
                     score: r.score,
@@ -3069,8 +2768,7 @@ async function init(router) {
                 const all = [...(vecList || []), ...(bm25List || [])];
 
                 all.forEach((item) => {
-                    // 使用 index (如 "1_2") 或 id 作为唯一键
-                    const uniqueKey = item.index || item.id;
+                    const uniqueKey = chatSliceKey(item);
                     if (!uniqueMap.has(uniqueKey)) {
                         uniqueMap.set(uniqueKey, item);
                     }
@@ -3107,12 +2805,7 @@ async function init(router) {
                 const all = [...(vecList || []), ...(bm25List || [])];
 
                 all.forEach((item) => {
-                    // 使用文档名+切片序号作为复合唯一键
-                    const fallbackId =
-                        (item.doc_name || "unknown") +
-                        "_" +
-                        (item.chunk_index || 0);
-                    const uniqueKey = item.id || fallbackId;
+                    const uniqueKey = JSON.stringify([normalizeCollectionId(item.source), item.doc_name ?? '', item.chunk_index ?? item.index ?? item.id]);
 
                     if (!uniqueMap.has(uniqueKey)) {
                         uniqueMap.set(uniqueKey, item);
@@ -3164,7 +2857,7 @@ async function init(router) {
                 message: err.message || "Unknown Query Error",
             });
         }
-    });
+    }
 
     router.post("/export_collection", async (req, res) => {
         const { collectionId } = req.body;
@@ -3241,25 +2934,43 @@ async function init(router) {
         const collectionPath = path.join(VECTOR_ROOT, safeName);
 
         try {
-            // 1. 检查是否存在
-            if (fs.existsSync(collectionPath)) {
-                if (!force) {
-                    return res.json({ success: false, reason: "exists" });
+            const imported = await runInQueue(safeName, async () => {
+                if (!force && fs.existsSync(collectionPath)) return false;
+                const zip = new AdmZip(Buffer.from(zipData.replace(/^data:.+;base64,/, ''), 'base64'));
+                await loadingPromises.get(safeName);
+                const temp = fs.mkdtempSync(path.join(VECTOR_ROOT, '.import-'));
+                const staged = path.join(temp, 'new');
+                const backup = path.join(temp, 'old');
+                let published = false;
+                try {
+                    zip.extractAllTo(staged, true);
+                    const manifest = JSON.parse(fs.readFileSync(path.join(staged, 'index.json'), 'utf8'));
+                    if (!Array.isArray(manifest.items)) throw Error('Invalid vector manifest');
+                    for (const item of manifest.items) {
+                        if (!item.id || !Array.isArray(item.vector) || !item.vector.length || !item.vector.every(Number.isFinite)) {
+                            throw Error('Invalid vector item');
+                        }
+                        if (!item.metadataFile) continue;
+                        if (path.basename(item.metadataFile) !== item.metadataFile || item.metadataFile === 'index.json') {
+                            throw Error('Invalid metadata filename');
+                        }
+                        JSON.parse(fs.readFileSync(path.join(staged, item.metadataFile), 'utf8'));
+                    }
+                    if (fs.existsSync(collectionPath)) fs.renameSync(collectionPath, backup);
+                    try {
+                        fs.renameSync(staged, collectionPath);
+                        published = true;
+                    } catch (error) {
+                        if (fs.existsSync(backup)) fs.renameSync(backup, collectionPath);
+                        throw error;
+                    }
+                    activeIndexes.delete(safeName);
+                    return true;
+                } finally {
+                    if (published || !fs.existsSync(backup)) fs.rmSync(temp, { recursive: true, force: true });
                 }
-                // 强制覆盖：先删除旧文件夹
-                fs.rmSync(collectionPath, { recursive: true, force: true });
-            }
-
-            // 2. 处理 Base64 并解压
-            // 去掉 Data URI 前缀 (如 "data:application/zip;base64,")
-            const base64Data = zipData.replace(/^data:.+;base64,/, "");
-            const buffer = Buffer.from(base64Data, "base64");
-
-            const zip = new AdmZip(buffer);
-            zip.extractAllTo(collectionPath, true); // true = overwrite
-
-            // 3. 强制清除可能存在的内存缓存，确保下次读取是新的
-            if (activeIndexes.has(safeName)) activeIndexes.delete(safeName);
+            });
+            if (!imported) return res.json({ success: false, reason: 'exists' });
 
             console.log(`[Anima RAG] 📥 导入数据库成功: ${safeName}`);
             res.json({ success: true });
@@ -3423,85 +3134,22 @@ async function init(router) {
                 const items = await targetIndex.listItems();
                 const folderPath = path.join(VECTOR_ROOT, safeName);
 
-                let successCount = 0;
-                let failCount = 0;
-
-                // 遍历所有条目
+                const additions = [];
                 for (const item of items) {
-                    try {
-                        // 1. 读取物理文件获取文本
-                        const fileName = item.metadataFile || `${item.id}.json`;
-                        const filePath = path.join(folderPath, fileName);
-
-                        if (!fs.existsSync(filePath)) {
-                            console.warn(
-                                `[Anima Rebuild] ❌ 文件丢失: ${fileName}`,
-                            );
-                            failCount++;
-                            continue;
-                        }
-
-                        const fileContent = await fs.promises.readFile(
-                            filePath,
-                            "utf-8",
-                        );
-                        const fullData = JSON.parse(fileContent);
-                        // 兼容元数据位置
-                        const meta = fullData.metadata || fullData;
-                        const text = meta.text;
-
-                        if (!text) {
-                            console.warn(
-                                `[Anima Rebuild] ⚠️ 条目无文本，跳过: ${item.id}`,
-                            );
-                            failCount++;
-                            continue;
-                        }
-
-                        // 2. 重新向量化 (调用 OpenAI/DeepSeek)
-                        // 注意：这里是串行的，速度较慢，但安全
-                        const newVector = await getEmbedding(text, apiConfig);
-
-                        // 3. 更新数据库
-                        // Vectra 没有原地的 update，我们需要：先删 -> 后加
-                        // 为了保留原来的 ID 引用（如果有外部依赖），理想情况是保留 ID。
-                        // 但 RAG 系统通常只依赖内容，生成新 ID 也是安全的。
-                        // 为了稳妥，我们采用“删除旧条目 -> 插入新条目”
-
-                        // A. 删除旧的
-                        await targetIndex.deleteItem(item.id);
-                        // 同时删除旧物理文件（因为 insertItem 会生成新的）
-                        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-
-                        // B. 插入新的 (携带旧的 metadata)
-                        await targetIndex.insertItem({
-                            vector: newVector,
-                            metadata: meta, // 包含 timestamp, index, batch_id, tags 等
-                        });
-
-                        successCount++;
-
-                        // 简单的后端日志进度
-                        if (successCount % 5 === 0)
-                            console.log(
-                                `[Anima Rebuild] ${safeName}: ${successCount}/${items.length}`,
-                            );
-                    } catch (err) {
-                        console.error(
-                            `[Anima Rebuild] 单条失败 (${item.id}): ${err.message}`,
-                        );
-                        failCount++;
-                    }
+                    const raw = item.metadataFile
+                        ? JSON.parse(await fs.promises.readFile(path.join(folderPath, item.metadataFile), 'utf8'))
+                        : item.metadata;
+                    const metadata = raw.metadata || raw;
+                    if (!metadata.text) throw new Error('Missing text for vector rebuild');
+                    const vector = await getEmbedding(metadata.text, apiConfig);
+                    additions.push({ id: item.id, vector, metadata });
                 }
-
-                console.log(
-                    `[Anima Rebuild] ✅ 库 ${safeName} 重建完毕. 成功: ${successCount}, 失败: ${failCount}`,
-                );
-
+                await stageVectors(targetIndex, items, additions);
+                activeIndexes.delete(safeName);
                 res.json({
                     success: true,
                     collectionId: safeName,
-                    stats: { success: successCount, failed: failCount },
+                    stats: { success: additions.length, failed: 0 },
                 });
             });
         } catch (err) {
@@ -3527,34 +3175,13 @@ async function init(router) {
         }
 
         try {
-            // 1. 先从内存缓存中移除
-            if (activeIndexes.has(collectionId)) {
-                activeIndexes.delete(collectionId);
-            }
-            if (writeQueues.has(collectionId)) {
-                writeQueues.delete(collectionId);
-            }
-
-            // 2. 构建路径
-            const safeName = collectionId.replace(
-                /[^a-zA-Z0-9@\-\._\u4e00-\u9fa5]/g,
-                "_",
-            );
-            const collectionPath = path.join(VECTOR_ROOT, safeName);
-
-            // 3. 检查是否存在
-            if (!fs.existsSync(collectionPath)) {
-                return res.json({
-                    success: true,
-                    message: "Folder did not exist",
-                });
-            }
-
-            // 4. 物理删除 (递归)
-            // Node.js 14.14+ 支持 { recursive: true }
-            fs.rmSync(collectionPath, { recursive: true, force: true });
-
-            // 🌟 移除了强制删除 BM25 库的代码，实现两库分离独立删除
+            const safeName = normalizeCollectionId(collectionId);
+            await runInQueue(safeName, async () => {
+                await loadingPromises.get(safeName);
+                activeIndexes.delete(safeName);
+                // This endpoint manages the vector library only.
+                fs.rmSync(path.join(VECTOR_ROOT, safeName), { recursive: true, force: true });
+            });
 
             console.log(`[Anima RAG] 🗑️ 向量数据库已物理删除: ${collectionId}`);
             res.json({ success: true });
@@ -3566,209 +3193,39 @@ async function init(router) {
         }
     });
 
-    router.post("/delete_batch", async (req, res) => {
-        const { collectionId, batch_id } = req.body;
-
-        // 使用队列包装，确保安全
-        await runInQueue(collectionId, async () => {
-            if (!collectionId || batch_id === undefined) {
-                // 注意：这里是在 async 回调里，不能直接 return res
-                // 必须抛出错误让 runInQueue 的 catch 捕获，或者在这里发送响应
-                res.status(400).send("Missing collectionId or batch_id");
-                return;
-            }
-
-            const targetIndex = await getIndex(collectionId);
-
-            // 1. 强制重新加载，确保拿到磁盘最新状态
-            // (LocalIndex 有时会缓存旧数据，虽然我们加了 activeIndexes，但为了保险起见，listItems 是安全的)
-            const allItems = await targetIndex.listItems();
-
-            // 2. 筛选目标 (严格字符串比对)
-            // 注意：一定要做 String 转换，防止 json 里是数字而参数是字符串导致漏选
-            const targets = allItems.filter(
-                (item) =>
-                    item.metadata &&
-                    String(item.metadata.batch_id) === String(batch_id),
-            );
-
-            if (targets.length === 0) {
-                console.log(
-                    `[Anima RAG] Batch ${batch_id} 无旧数据，无需删除。`,
-                );
-                res.json({ success: true, count: 0 });
-                return;
-            }
-
-            console.log(
-                `[Anima RAG] 🔍 发现 Batch ${batch_id} 待删除条目: ${targets.length} 个`,
-            );
-
-            // =========================================================
-            // 🔥 核心修复：预先构建“死刑名单” (Deletion Plan)
-            // 防止在删除过程中 item 对象属性丢失或索引状态改变
-            // =========================================================
-            const deletionPlan = targets.map((item) => {
-                // 构建绝对路径
-                // 假设 collectionId 本身就是文件夹名（经过 safeName 处理）
-                const safeName = collectionId.replace(
-                    /[^a-zA-Z0-9@\-\._\u4e00-\u9fa5]/g,
-                    "_",
-                );
-                const collectionPath = path.join(VECTOR_ROOT, safeName);
-
-                return {
-                    id: item.id,
-                    // 确保拿到 metadataFile，如果不存在则为 null
-                    filePath: item.metadataFile
-                        ? path.join(collectionPath, item.metadataFile)
-                        : null,
-                };
+    async function deleteSlices(req, res, field) {
+        const { collectionId } = req.body;
+        const value = req.body[field];
+        if (!collectionId || value == null || value === '') {
+            return res.status(400).send(`Missing collectionId or ${field}`);
+        }
+        try {
+            const id = normalizeCollectionId(collectionId);
+            const result = await runInQueue(id, async () => {
+                const target = await getIndex(id, false);
+                const items = target ? await target.listItems() : [];
+                const removed = items.filter(item => String(item.metadata?.[field]) === String(value));
+                const { physicalCount } = await stageVectors(target, removed, [], () =>
+                    bm25Engine.deleteDocuments(id, removed.map(item => item.id), { [field]: value }));
+                if (removed.length) activeIndexes.delete(id);
+                return { success: true, count: removed.length, physicalCount };
             });
+            res.json(result);
+        } catch (error) {
+            res.status(500).json({ success: false, message: error.message });
+        }
+    }
 
-            // =========================================================
-            // 3. 执行处决 (Execute Deletion)
-            // =========================================================
-            let deletedCount = 0;
-            let physicalDeleteCount = 0;
+    router.post('/delete_batch', (req, res) => deleteSlices(req, res, 'batch_id'));
 
-            for (const plan of deletionPlan) {
-                try {
-                    // A. 逻辑删除 (从 index.json 移除)
-                    await targetIndex.deleteItem(plan.id);
-                    deletedCount++;
-
-                    // B. 物理删除 (从磁盘移除 .json)
-                    if (plan.filePath) {
-                        if (fs.existsSync(plan.filePath)) {
-                            fs.unlinkSync(plan.filePath);
-                            physicalDeleteCount++;
-                            // console.log(`[Anima] 🗑️ 文件已删: ${path.basename(plan.filePath)}`);
-                        } else {
-                            // 文件不存在可能是已经被删了，或者路径不对，打印个警告以便调试
-                            console.warn(
-                                `[Anima] ⚠️ 文件未找到 (跳过): ${plan.filePath}`,
-                            );
-                        }
-                    }
-                } catch (err) {
-                    console.error(
-                        `[Anima] 删除单条失败 (ID: ${plan.id}): ${err.message}`,
-                    );
-                }
-            }
-
-            const idsToDelete = deletionPlan.map((p) => p.id);
-            if (idsToDelete.length > 0) {
-                // 加 catch 防止由于 BM25 没数据报错影响主流程
-                await bm25Engine
-                    .deleteDocuments(collectionId, idsToDelete)
-                    .catch((e) => console.error(e));
-            }
-
-            console.log(
-                `[Anima RAG] 🧹 Batch ${batch_id} 清理完毕: 索引删除了 ${deletedCount} 个, 物理文件删除了 ${physicalDeleteCount} 个`,
-            );
-
-            // 4. 响应前端
-            res.json({
-                success: true,
-                count: deletedCount,
-                physicalCount: physicalDeleteCount,
-            });
-        });
-    });
-
-    router.post("/delete", async (req, res) => {
-        const { collectionId, index } = req.body;
-
-        await runInQueue(collectionId, async () => {
-            if (!collectionId || index === undefined) {
-                res.status(400).send("Missing collectionId or index");
-                return;
-            }
-
-            console.log(
-                `[Anima RAG] 收到删除请求: Collection=${collectionId}, Index=${index}`,
-            );
-
-            const targetIndex = await getIndex(collectionId);
-            const allItems = await targetIndex.listItems();
-
-            // 1. 筛选目标
-            const targets = allItems.filter(
-                (item) =>
-                    item.metadata &&
-                    String(item.metadata.index) === String(index),
-            );
-
-            if (targets.length === 0) {
-                console.log(
-                    `[Anima RAG] 未找到 Index ${index} 的记录，跳过删除。`,
-                );
-                res.json({ success: true, count: 0 });
-                return;
-            }
-
-            // 2. 构建“死刑名单” (Deletion Plan)
-            const safeName = collectionId.replace(
-                /[^a-zA-Z0-9@\-\._\u4e00-\u9fa5]/g,
-                "_",
-            );
-            const collectionPath = path.join(VECTOR_ROOT, safeName);
-
-            const deletionPlan = targets.map((item) => ({
-                id: item.id,
-                filePath: item.metadataFile
-                    ? path.join(collectionPath, item.metadataFile)
-                    : null,
-            }));
-
-            // 3. 执行删除
-            let deletedCount = 0;
-            let physicalDeleteCount = 0;
-
-            for (const plan of deletionPlan) {
-                try {
-                    // A. 逻辑删除
-                    await targetIndex.deleteItem(plan.id);
-                    deletedCount++;
-
-                    // B. 物理删除
-                    if (plan.filePath) {
-                        if (fs.existsSync(plan.filePath)) {
-                            fs.unlinkSync(plan.filePath);
-                            physicalDeleteCount++;
-                            // console.log(`[Anima] 🗑️ 单条物理文件已删: ${path.basename(plan.filePath)}`);
-                        }
-                    }
-                } catch (e) {
-                    console.warn(`[Anima RAG] 单条删除异常: ${e.message}`);
-                }
-            }
-
-            const idsToDelete = deletionPlan.map((p) => p.id);
-            if (idsToDelete.length > 0) {
-                await bm25Engine
-                    .deleteDocuments(collectionId, idsToDelete)
-                    .catch((e) => console.error(e));
-            }
-
-            console.log(
-                `[Anima RAG] ✅ Index ${index} 删除完成: 索引-${deletedCount}, 文件-${physicalDeleteCount}`,
-            );
-            res.json({
-                success: true,
-                count: deletedCount,
-                physicalCount: physicalDeleteCount,
-            });
-        });
-    });
+    router.post('/delete', (req, res) => deleteSlices(req, res, 'index'));
 
     router.post("/proxy/forward", async (req, res) => {
         const { targetUrl, method, headers, body, isStream } = req.body;
         if (!targetUrl)
             return res.status(400).json({ error: "Missing targetUrl" });
+
+        let activeDispatcher = null;
 
         try {
             console.log(
@@ -3776,7 +3233,9 @@ async function init(router) {
             );
             const fetchOptions = {
                 method: method || "GET",
-                headers: headers || {},
+                // Prefer an uncompressed response. Some upstream gateways ignore
+                // this, so non-stream responses are also decoded defensively.
+                headers: { ...(headers || {}), "Accept-Encoding": "identity" },
             };
             if (body)
                 fetchOptions.body =
@@ -3799,20 +3258,74 @@ async function init(router) {
             }
 
             if (useProxy) {
-                // 挂载 ST 配置的动态代理
-                fetchOptions.dispatcher = new ProxyAgent(stProxyConfig.url);
                 console.log(
                     `[Anima Proxy] 🛡️ 正在使用代理转发: ${stProxyConfig.url}`,
                 );
             } else {
-                // ⚡ 不配置 dispatcher，原生走直连
                 console.log(`[Anima Proxy] ⚡ 正在使用直连转发 (无代理)`);
             }
 
-            const response = await fetch(targetUrl, fetchOptions);
+            // =========================================================
+            // 🛠️ 修复 ERR_HTTP2_INVALID_SESSION 崩溃：
+            // 全局 dispatcher 会复用已被远端(GOAWAY)关闭的 HTTP/2 会话，
+            // 导致 keep-alive 的下一次请求直接崩溃。
+            // 这里为每个请求创建独立 dispatcher 并强制降级 HTTP/1.1，
+            // 同时针对瞬时网络错误自动重试。
+            // =========================================================
+            const createDispatcher = () => {
+                const { ProxyAgent, Agent } = getUndici();
+                const baseOpts = { allowH2: false };
+                return useProxy
+                    ? new ProxyAgent({ uri: stProxyConfig.url, ...baseOpts })
+                    : new Agent(baseOpts);
+            };
+
+            const RETRYABLE_CODES = [
+                "ERR_HTTP2_INVALID_SESSION",
+                "UND_ERR_SOCKET",
+                "UND_ERR_CONNECT_TIMEOUT",
+                "ECONNRESET",
+                "EPIPE",
+                "ETIMEDOUT",
+            ];
+            const MAX_RETRIES = 2;
+
+            let response = null;
+
+            for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+                const dispatcher = createDispatcher();
+                try {
+                    response = await fetch(targetUrl, {
+                        ...fetchOptions,
+                        dispatcher,
+                    });
+                    activeDispatcher = dispatcher;
+                    break;
+                } catch (err) {
+                    try { await dispatcher.close(); } catch (_) {}
+                    const code = err?.cause?.code || err?.code;
+                    if (RETRYABLE_CODES.includes(code) && attempt < MAX_RETRIES) {
+                        const delay = 500 * (attempt + 1);
+                        console.warn(
+                            `[Anima Proxy] ⚠️ 网络层错误 (${code})，${attempt + 1}/${MAX_RETRIES} 次重试 (${delay}ms 后)...`,
+                        );
+                        await new Promise((r) => setTimeout(r, delay));
+                        continue;
+                    }
+                    throw err;
+                }
+            }
+
+            const closeDispatcher = () => {
+                if (activeDispatcher) {
+                    activeDispatcher.close().catch(() => {});
+                    activeDispatcher = null;
+                }
+            };
 
             if (!response.ok) {
-                const errText = await response.text();
+                const errText = await readResponseText(response);
+                closeDispatcher();
                 return res.status(response.status).send(errText);
             }
 
@@ -3820,10 +3333,12 @@ async function init(router) {
                 res.setHeader("Content-Type", "text/event-stream");
                 res.setHeader("Cache-Control", "no-cache");
                 res.setHeader("Connection", "keep-alive");
+                res.on("close", closeDispatcher);
                 if (response.body.pipe) {
                     response.body.pipe(res);
                     response.body.on('error', (pipeErr) => {
                         console.error(`[Anima Proxy] 流管道错误:`, pipeErr);
+                        closeDispatcher();
                         try { res.end(); } catch (_) {}
                     });
                 } else {
@@ -3838,14 +3353,21 @@ async function init(router) {
                     } catch (streamErr) {
                         console.error(`[Anima Proxy] 流读取中断:`, streamErr);
                         try { res.end(); } catch (_) {}
+                    } finally {
+                        closeDispatcher();
                     }
                 }
             } else {
-                const data = await response.json();
+                const data = await readResponseJson(response);
+                closeDispatcher();
                 res.json(data);
             }
         } catch (error) {
             console.error(`[Anima Proxy] 崩溃:`, error);
+            if (activeDispatcher) {
+                activeDispatcher.close().catch(() => {});
+                activeDispatcher = null;
+            }
             if (!res.headersSent) {
                 res.status(502).json({ error: error.message });
             } else {
