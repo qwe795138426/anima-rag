@@ -16,6 +16,34 @@ const BM25_ROOT = process.env.ANIMA_BM25_ROOT
     : path.join(__dirname, "data", "bm25_indexes");
 let stopWords;
 
+// Normalize once per build. Keep repeated index words for BM25 term frequency,
+// but only expose distinct tags, in their original order.
+function prepareDictionary(dictionary, batch = false) {
+    const words = (list, text) => {
+        // Full builds ignore non-string legacy fields. Batch imports retain
+        // their existing validation for malformed, non-empty delimiters.
+        if (!Array.isArray(list)) {
+            if (!batch && typeof text !== 'string') return [];
+            list = (text || '').split(/[,，|]/);
+        }
+        return list.map(word => word?.trim()).filter(Boolean);
+    };
+    return dictionary.map(rule => {
+        const triggers = words(rule.triggers, rule.trigger);
+        const indexWords = words(rule.indexWords, rule.index);
+        return { triggers: [...new Set([...triggers, ...indexWords])], indexWords };
+    });
+}
+
+function matchDictionary(text, rules) {
+    const matches = [];
+    for (const { triggers, indexWords } of rules) {
+        if (triggers.some(trigger => text.includes(trigger))) matches.push(...indexWords);
+    }
+    return { tags: [...new Set(matches)], searchableText: [text, ...matches].join(' ') };
+}
+
+function createEngine(BM25_ROOT) {
 class BM25Engine {
     constructor() {
         if (!fs.existsSync(BM25_ROOT)) {
@@ -323,54 +351,12 @@ class BM25Engine {
             bm25: { k1: 1.2, b: 0.75 },
         });
 
-        const documents = chunks.map((chunk) => {
-            let searchableParts = [chunk.text];
-            let finalTags = []; // 🟢 BM25专属标签池，完全由词典决定！
-
-            dictionary.forEach((rule) => {
-                // 🟢 兼容前端的 { trigger: "A,B", index: "C" } 格式
-                let safeTriggers = [];
-                if (Array.isArray(rule.triggers)) safeTriggers = rule.triggers;
-                else if (typeof rule.trigger === "string")
-                    safeTriggers = rule.trigger.split(/[,，|]/);
-
-                let safeIndexWords = [];
-                if (Array.isArray(rule.indexWords))
-                    safeIndexWords = rule.indexWords;
-                else if (typeof rule.index === "string")
-                    safeIndexWords = rule.index.split(/[,，|]/);
-
-                // 清洗首尾空格并过滤空值
-                safeTriggers = safeTriggers
-                    .map((t) => t?.trim())
-                    .filter(Boolean);
-                safeIndexWords = safeIndexWords
-                    .map((w) => w?.trim())
-                    .filter(Boolean);
-
-                // 兜底逻辑：如果用户没填触发词，默认用索引词做触发词
-                const combinedTriggers = [
-                    ...new Set([...safeTriggers, ...safeIndexWords]),
-                ];
-
-                const hasTrigger = combinedTriggers.some((trigger) =>
-                    chunk.text.includes(trigger),
-                );
-
-                if (hasTrigger) {
-                    searchableParts.push(...safeIndexWords);
-                    finalTags.push(...safeIndexWords);
-                }
-            });
-
-            return {
-                ...chunk,
-                // 🛑 核心修改：彻底抛弃原本的 chunk.tags，只用词典命中生成的 finalTags
-                tags: finalTags.length > 0 ? [...new Set(finalTags)] : [],
-                _source_db: dbId,
-                searchableText: searchableParts.join(" "),
-            };
-        });
+        const rules = chunks.length ? prepareDictionary(dictionary) : [];
+        const documents = chunks.map(chunk => ({
+            ...chunk,
+            ...matchDictionary(chunk.text, rules),
+            _source_db: dbId,
+        }));
 
         miniSearch.addAll(documents);
 
@@ -448,49 +434,20 @@ class BM25Engine {
             if (slice.index != null) indices.add(String(slice.index));
             latest.set(slice.index == null ? `id:${slice.id}` : `index:${slice.index}`, slice);
         }
+        const rules = latest.size ? prepareDictionary(dictionary, true) : [];
         if (indices.size) this._discardMatching(miniSearch, doc => doc.index != null && indices.has(String(doc.index)));
         for (const slice of latest.values()) {
-            // ⚠️ 修复：把单条插入的词典判断逻辑补回来！
-            let searchableParts = [slice.text];
-            let finalTags = [];
-
-            dictionary.forEach((rule) => {
-                let safeTriggers = Array.isArray(rule.triggers)
-                    ? rule.triggers
-                    : (rule.trigger || "").split(/[,，|]/);
-                let safeIndexWords = Array.isArray(rule.indexWords)
-                    ? rule.indexWords
-                    : (rule.index || "").split(/[,，|]/);
-
-                safeTriggers = safeTriggers
-                    .map((t) => t?.trim())
-                    .filter(Boolean);
-                safeIndexWords = safeIndexWords
-                    .map((w) => w?.trim())
-                    .filter(Boolean);
-                const combinedTriggers = [
-                    ...new Set([...safeTriggers, ...safeIndexWords]),
-                ];
-
-                const hasTrigger = combinedTriggers.some((trigger) =>
-                    slice.text.includes(trigger),
-                );
-                if (hasTrigger) {
-                    searchableParts.push(...safeIndexWords);
-                    finalTags.push(...safeIndexWords);
-                }
-            });
-
+            const { tags, searchableText } = matchDictionary(slice.text, rules);
             const doc = {
                 id: String(slice.id ?? slice.index),
                 index: slice.index,
                 text: slice.text,
-                tags: finalTags.length > 0 ? [...new Set(finalTags)] : [],
+                tags,
                 timestamp: slice.timestamp || Date.now(),
                 batch_id: slice.batch_id || 0,
                 chunk_index: slice.chunk_index,
                 doc_name: slice.doc_name,
-                searchableText: searchableParts.join(" "), // ⚠️ 修复：拼装隐藏搜索域
+                searchableText,
                 _source_db: safeDbId,
             };
 
@@ -1138,4 +1095,10 @@ class BM25Engine {
     }
 }
 
-module.exports = new BM25Engine();
+    const engine = new BM25Engine();
+    engine.root = BM25_ROOT;
+    return engine;
+}
+
+module.exports = createEngine(BM25_ROOT);
+module.exports.createEngine = createEngine;

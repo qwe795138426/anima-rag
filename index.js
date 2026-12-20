@@ -5,7 +5,9 @@ const { getLocalIndex } = require("./lazy_vectra");
 const { normalizeCollectionId } = require("./ignore_filter");
 const { atomicWrite, stageVectors, createQueue, cacheEmbeddings } = require("./memory_store");
 const AdmZip = require("adm-zip");
-const bm25Engine = require("./bm25_engine");
+const defaultEngine = require('./bm25_engine');
+const { createHash } = require('node:crypto');
+const { createMemorySync } = require('./memory_sync');
 const {
     buildScopedIgnoreFilter,
     normalizeIgnoreIds,
@@ -54,8 +56,30 @@ function getUndici() {
     return undiciModule;
 }
 
-const VECTOR_ROOT = path.join(__dirname, "vectors");
-const SESSION_ROOT = path.join(__dirname, "data", "sessions");
+function parseSliceIndex(index) {
+    const [batch, slice] = String(index ?? '0_0').split('_');
+    return { batch: parseInt(batch || 0), slice: parseInt(slice || 0) };
+}
+
+function compareVectorTimeline(a, b) {
+    const left = a.item.metadata;
+    const right = b.item.metadata;
+    const timeA = new Date(left.timestamp || 0).getTime();
+    const timeB = new Date(right.timestamp || 0).getTime();
+    if (timeA > 0 && timeB > 0 && timeA !== timeB) return timeA - timeB;
+
+    const idA = parseSliceIndex(left.index);
+    const idB = parseSliceIndex(right.index);
+    // Preserve legacy parseInt prefixes and stable ties: sort treats NaN as 0.
+    if (idA.batch !== idB.batch) return idA.batch - idB.batch;
+    return idA.slice - idB.slice;
+}
+
+// Keep the legacy single-user paths. Every other authenticated account gets
+// separate handlers, queues, echo state, embedding cache and physical files.
+function createRoutes(root, bm25Engine) {
+const VECTOR_ROOT = path.join(root, 'vectors');
+const SESSION_ROOT = path.join(root, 'data', 'sessions');
 const activeIndexes = new Map();
 const runInQueue = createQueue();
 const runSession = createQueue();
@@ -346,9 +370,7 @@ async function getEmbedding(text, config) {
     try {
         const fetchUrl = `${config.url.replace(/\/+$/, "")}/embeddings`;
 
-        console.log(
-            `[Anima Debug] Embedding Request -> URL: ${fetchUrl}, Model: ${config.model}`,
-        );
+
 
         const response = await fetch(fetchUrl, {
             method: "POST",
@@ -364,22 +386,7 @@ async function getEmbedding(text, config) {
         });
 
         if (!response.ok) {
-            const errText = await response.text();
-            let cleanMessage = "Unknown API Error";
-            try {
-                // 尝试解析 JSON
-                const errJson = JSON.parse(errText);
-                cleanMessage =
-                    errJson.error?.message ||
-                    errJson.message ||
-                    JSON.stringify(errJson);
-            } catch (e) {
-                let stripped = errText.replace(/<[^>]*>?/gm, "").trim();
-                cleanMessage = stripped.replace(/\s+/g, " ").substring(0, 100);
-                if (!cleanMessage)
-                    cleanMessage = `HTTP Error ${response.status}`;
-            }
-            throw new Error(cleanMessage);
+            throw new Error(`向量 API 请求失败 (HTTP ${response.status})`);
         }
 
         const data = await response.json();
@@ -391,15 +398,7 @@ async function getEmbedding(text, config) {
             !Array.isArray(data.data) ||
             data.data.length === 0
         ) {
-            // 提取可能的实际错误信息返回给用户
-            const actualResponse = JSON.stringify(data).substring(0, 150); // 截取前150个字符防止日志炸裂
-            console.error(
-                `[Anima RAG] ❌ 向量 API 返回了异常的数据结构:`,
-                actualResponse,
-            );
-            throw new Error(
-                `向量 API 数据解析失败。请检查 API 厂商格式或模型是否正确。API 返回: ${actualResponse}...`,
-            );
+            throw new Error("向量 API 数据解析失败，请检查返回格式和模型配置");
         }
 
         const embedding = data.data[0]?.embedding;
@@ -418,11 +417,10 @@ async function getEmbedding(text, config) {
             );
         }
 
-        console.error(
-            "[Anima RAG] Embedding Failed (Network/Code):",
-            error.cause || error,
-        );
-        throw error;
+        const detail = /^向量 API (请求失败 \(HTTP \d{3}\)|数据解析失败，请检查返回格式和模型配置|返回了无效向量)$/.test(error.message)
+            ? error.message : error instanceof SyntaxError ? "向量服务返回了无效 JSON" : "向量请求失败，请检查网络及模型配置";
+        console.error("[Anima RAG]", detail);
+        throw new Error(detail);
     } finally {
         clearTimeout(timeoutId);
     }
@@ -592,7 +590,7 @@ async function queryMultiIndices(
         `[Anima Debug] [${taskTag}] 🚀 并行检索 ${indices.length} 个库...`,
     );
 
-    const promises = indices.map(async (idx) => {
+    const promises = indices.map(async ({ index: idx, current }) => {
         const sourceCollection = idx._debug_id || null;
         const scopedFilter = buildScopedIgnoreFilter(
             filter,
@@ -600,7 +598,10 @@ async function queryMultiIndices(
             currentSessionId,
             ignoreIds,
         );
-        const results = await queryIndexSafe(idx, vector, k, scopedFilter);
+        // Drop stale content before sending candidates to a reranker or
+        // persisting echo state. Check again after asynchronous ranking.
+        const results = (await queryIndexSafe(idx, vector, k, scopedFilter)).filter(({ item }) =>
+            current({ ...item.metadata, id: item.id, source: sourceCollection }));
 
         // 🔥 [修改这里] 为每个结果附带来源库的 ID
         return results.map((res) => {
@@ -1182,32 +1183,7 @@ async function performDynamicStrategy(indices, vector, config, ignoreIds = []) {
     // =========================================================
     // 原生：时间序列最终排序
     // =========================================================
-    finalResults.sort((a, b) => {
-        const itemA = a.item.metadata;
-        const itemB = b.item.metadata;
-
-        const timeA = new Date(itemA.timestamp || 0).getTime();
-        const timeB = new Date(itemB.timestamp || 0).getTime();
-        if (timeA > 0 && timeB > 0 && timeA !== timeB) {
-            return timeA - timeB;
-        }
-
-        const parseId = (str) => {
-            const parts = String(str ?? '0_0').split('_');
-            return {
-                batch: parseInt(parts[0] || 0),
-                slice: parseInt(parts[1] || 0),
-            };
-        };
-
-        const idA = parseId(itemA.index);
-        const idB = parseId(itemB.index);
-
-        if (idA.batch !== idB.batch) {
-            return idA.batch - idB.batch;
-        }
-        return idA.slice - idB.slice;
-    });
+    finalResults.sort(compareVectorTimeline);
 
     finalResults["_debug_logs"] = debugLogs;
     finalResults["_echo_pool"] = echoCandidatePool;
@@ -1215,14 +1191,20 @@ async function performDynamicStrategy(indices, vector, config, ignoreIds = []) {
     return finalResults;
 }
 
-async function init(router) {
-    if (!fs.existsSync(VECTOR_ROOT)) {
+const routes = new Map();
+const router = {
+    post: (name, fn) => routes.set('post ' + name, fn),
+    get: (name, fn) => routes.set('get ' + name, fn),
+};
+const memory = createMemorySync({ root, bm25Engine, runInQueue, getIndex, getEmbedding, activeIndexes });
+router.post('/memory/sync', memory.sync);
+if (!fs.existsSync(VECTOR_ROOT)) {
         fs.mkdirSync(VECTOR_ROOT, { recursive: true });
     }
-    console.log("[Anima RAG] 向量存储根目录就绪:", VECTOR_ROOT);
+    console.log("[Anima RAG] 向量存储根目录就绪");
 
     // ✨ 新增：自动读取 SillyTavern 全局的 config.yaml 代理配置
-    try {
+    if (root === __dirname) try {
         const configPath = path.join(__dirname, "../../config.yaml");
         if (fs.existsSync(configPath)) {
             const configData = yaml.load(fs.readFileSync(configPath, "utf8"));
@@ -1237,7 +1219,7 @@ async function init(router) {
                     stProxyConfig.bypass = configData.requestProxy.bypass;
                 }
                 console.log(
-                    `[Anima Proxy] 🛡️ 已继承 ST 全局代理配置: ${stProxyConfig.url}`,
+                    "[Anima Proxy] 已继承 ST 全局代理配置",
                 );
             } else {
                 console.log(
@@ -1246,10 +1228,7 @@ async function init(router) {
             }
         }
     } catch (e) {
-        console.warn(
-            "[Anima Proxy] ⚠️ 读取 ST config.yaml 失败，将默认使用直连:",
-            e.message,
-        );
+        console.warn("[Anima Proxy] 读取代理配置失败，将默认使用直连");
     }
 
     // API: 存入
@@ -1448,7 +1427,7 @@ async function init(router) {
 
     router.get("/bm25/list", async (req, res) => {
         try {
-            const bm25Root = path.join(__dirname, "data", "bm25_indexes");
+            const bm25Root = bm25Engine.root;
             if (!fs.existsSync(bm25Root)) {
                 return res.json([]); // 如果目录不存在，返回空列表
             }
@@ -1478,12 +1457,7 @@ async function init(router) {
                 /[^a-zA-Z0-9@\-\._\u4e00-\u9fa5]/g,
                 "_",
             );
-            const filePath = path.join(
-                __dirname,
-                "data",
-                "bm25_indexes",
-                `${safeName}.json`,
-            );
+            const filePath = path.join(bm25Engine.root, `${safeName}.json`);
 
             if (!fs.existsSync(filePath)) {
                 return res
@@ -1556,12 +1530,7 @@ async function init(router) {
         try {
             await runInQueue(safeName, async () => {
                 // 1. 读取底层的 BM25 库文件
-                const bm25Path = path.join(
-                    __dirname,
-                    "data",
-                    "bm25_indexes",
-                    `${safeName}.json`,
-                );
+                const bm25Path = path.join(bm25Engine.root, `${safeName}.json`);
                 if (!fs.existsSync(bm25Path)) {
                     throw new Error("BM25 库文件不存在，无法提取原文");
                 }
@@ -1668,12 +1637,7 @@ async function init(router) {
                     console.log(
                         `[Anima BM25] ⚠️ 未检测到向量库，尝试从旧 BM25 库提取原文...`,
                     );
-                    const bm25Path = path.join(
-                        __dirname,
-                        "data",
-                        "bm25_indexes",
-                        `${safeName}.json`,
-                    );
+                    const bm25Path = path.join(bm25Engine.root, `${safeName}.json`);
 
                     if (fs.existsSync(bm25Path)) {
                         const indexData = JSON.parse(
@@ -1926,12 +1890,7 @@ async function init(router) {
 
             // 2. 🟢 核心修复：如果向量库不存在（或被清空），尝试兜底读取同名的 BM25 本地文件
             if (validItems.length === 0) {
-                const bm25Path = path.join(
-                    __dirname,
-                    "data",
-                    "bm25_indexes",
-                    `${safeName}.json`,
-                );
+                const bm25Path = path.join(bm25Engine.root, `${safeName}.json`);
                 if (fs.existsSync(bm25Path)) {
                     const indexData = JSON.parse(
                         await fs.promises.readFile(bm25Path, "utf-8"),
@@ -2077,6 +2036,7 @@ async function init(router) {
             let bm25KbResults = [];
 
             // --- 任务 A: 聊天记录检索 ---
+            const eligible = memory.filter(req.user);
             const chatTask = async () => {
                 if (!vector) return [];
                 const targetIds = Array.isArray(chatContext.ids)
@@ -2099,7 +2059,7 @@ async function init(router) {
                     )
                 ).filter((i) => i !== null);
 
-                const uniqueIndices = [...new Set(rawIndices)];
+                const uniqueIndices = [...new Set(rawIndices)].map(index => ({ index, current: eligible }));
                 if (uniqueIndices.length === 0) return [];
 
                 const strat = chatContext.strategy;
@@ -2174,7 +2134,7 @@ async function init(router) {
                     )
                 ).filter((i) => i !== null);
 
-                const uniqueIndices = [...new Set(rawIndices)];
+                const uniqueIndices = [...new Set(rawIndices)].map(index => ({ index, current: eligible }));
                 if (uniqueIndices.length === 0) return [];
 
                 const strat = kbContext.strategy || { min_score: 0.5 };
@@ -2706,34 +2666,7 @@ async function init(router) {
             }
 
             if (finalChatResults.length > 0) {
-                finalChatResults.sort((a, b) => {
-                    const itemA = a.item.metadata;
-                    const itemB = b.item.metadata;
-
-                    // 1. Timestamp
-                    const timeA = new Date(itemA.timestamp || 0).getTime();
-                    const timeB = new Date(itemB.timestamp || 0).getTime();
-                    if (timeA > 0 && timeB > 0 && timeA !== timeB) {
-                        return timeA - timeB;
-                    }
-
-                    // 2. Index (Batch_Slice)
-                    const parseId = (str) => {
-                        const parts = String(str ?? '0_0').split('_');
-                        return {
-                            batch: parseInt(parts[0] || 0),
-                            slice: parseInt(parts[1] || 0),
-                        };
-                    };
-
-                    const idA = parseId(itemA.index);
-                    const idB = parseId(itemB.index);
-
-                    if (idA.batch !== idB.batch) {
-                        return idA.batch - idB.batch;
-                    }
-                    return idA.slice - idB.slice;
-                });
+                finalChatResults.sort(compareVectorTimeline);
             }
 
             // 6. 格式化输出函数
@@ -2755,8 +2688,11 @@ async function init(router) {
                     type: "vector",
                 }));
             };
-            const formattedVectorChat = formatResults(finalChatResults);
-            const formattedVectorKb = formatResults(kbRaw);
+            const current = memory.filter(req.user);
+            const formattedVectorChat = formatResults(finalChatResults).filter(current);
+            const formattedVectorKb = formatResults(kbRaw).filter(current);
+            bm25ChatResults = bm25ChatResults.filter(current);
+            bm25KbResults = bm25KbResults.filter(current);
 
             // ============================================================
             // 🧠 [新增] 后端核心：双轨去重与排序逻辑
@@ -2946,10 +2882,14 @@ async function init(router) {
                     zip.extractAllTo(staged, true);
                     const manifest = JSON.parse(fs.readFileSync(path.join(staged, 'index.json'), 'utf8'));
                     if (!Array.isArray(manifest.items)) throw Error('Invalid vector manifest');
+                    const dimensions = manifest.items[0]?.vector?.length;
+                    const ids = new Set();
                     for (const item of manifest.items) {
-                        if (!item.id || !Array.isArray(item.vector) || !item.vector.length || !item.vector.every(Number.isFinite)) {
+                        if (!item.id || ids.has(item.id) || !Array.isArray(item.vector) || !item.vector.length ||
+                            item.vector.length !== dimensions || !item.vector.every(Number.isFinite)) {
                             throw Error('Invalid vector item');
                         }
+                        ids.add(item.id);
                         if (!item.metadataFile) continue;
                         if (path.basename(item.metadataFile) !== item.metadataFile || item.metadataFile === 'index.json') {
                             throw Error('Invalid metadata filename');
@@ -3220,17 +3160,29 @@ async function init(router) {
 
     router.post('/delete', (req, res) => deleteSlices(req, res, 'index'));
 
-    router.post("/proxy/forward", async (req, res) => {
+    router.post("/proxy/forward", (req, res) => forward(req, res, false));
+    router.post("/proxy/status", (req, res) => {
+        try {
+            if (!req.app?.locals?.consumeStatusDispatch?.(req.user, req.body.statusTicket)) return res.sendStatus(409);
+        } catch {
+            return res.sendStatus(503);
+        }
+        return forward(req, res, true);
+    });
+    async function forward(req, res, once) {
         const { targetUrl, method, headers, body, isStream } = req.body;
         if (!targetUrl)
             return res.status(400).json({ error: "Missing targetUrl" });
 
         let activeDispatcher = null;
+        const closeDispatcher = async () => {
+            const dispatcher = activeDispatcher;
+            activeDispatcher = null;
+            try { await dispatcher?.close?.(); } catch (_) { /* cleanup must not fail the response */ }
+        };
 
         try {
-            console.log(
-                `[Anima Proxy] 🌐 转发 -> ${method || "GET"} ${targetUrl}`,
-            );
+            if (!once) console.log("[Anima Proxy] 正在转发请求");
             const fetchOptions = {
                 method: method || "GET",
                 // Prefer an uncompressed response. Some upstream gateways ignore
@@ -3257,11 +3209,9 @@ async function init(router) {
                 }
             }
 
-            if (useProxy) {
-                console.log(
-                    `[Anima Proxy] 🛡️ 正在使用代理转发: ${stProxyConfig.url}`,
-                );
-            } else {
+            if (useProxy && !once) {
+                console.log("[Anima Proxy] 正在使用代理转发");
+            } else if (!once) {
                 console.log(`[Anima Proxy] ⚡ 正在使用直连转发 (无代理)`);
             }
 
@@ -3273,6 +3223,8 @@ async function init(router) {
             // 同时针对瞬时网络错误自动重试。
             // =========================================================
             const createDispatcher = () => {
+                // Bun's fetch owns its pool and uses a native proxy option.
+                if (process.versions.bun) return null;
                 const { ProxyAgent, Agent } = getUndici();
                 const baseOpts = { allowH2: false };
                 return useProxy
@@ -3288,21 +3240,24 @@ async function init(router) {
                 "EPIPE",
                 "ETIMEDOUT",
             ];
-            const MAX_RETRIES = 2;
+            // A lost POST response may already have incurred a model charge.
+            // Only read-only discovery calls may retry or follow redirects.
+            const canRetry = !once && /^(GET|HEAD)$/i.test(fetchOptions.method);
+            const MAX_RETRIES = canRetry ? 2 : 0;
 
             let response = null;
 
             for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-                const dispatcher = createDispatcher();
+                activeDispatcher = createDispatcher();
                 try {
                     response = await fetch(targetUrl, {
                         ...fetchOptions,
-                        dispatcher,
+                        ...(!canRetry && { redirect: 'error' }),
+                        ...(activeDispatcher ? { dispatcher: activeDispatcher } : useProxy ? { proxy: stProxyConfig.url } : {}),
                     });
-                    activeDispatcher = dispatcher;
                     break;
                 } catch (err) {
-                    try { await dispatcher.close(); } catch (_) {}
+                    await closeDispatcher();
                     const code = err?.cause?.code || err?.code;
                     if (RETRYABLE_CODES.includes(code) && attempt < MAX_RETRIES) {
                         const delay = 500 * (attempt + 1);
@@ -3316,17 +3271,11 @@ async function init(router) {
                 }
             }
 
-            const closeDispatcher = () => {
-                if (activeDispatcher) {
-                    activeDispatcher.close().catch(() => {});
-                    activeDispatcher = null;
-                }
-            };
 
             if (!response.ok) {
                 const errText = await readResponseText(response);
                 closeDispatcher();
-                return res.status(response.status).send(errText);
+                return res.status(response.status).send(once ? 'Status response unavailable' : errText);
             }
 
             if (isStream) {
@@ -3337,7 +3286,7 @@ async function init(router) {
                 if (response.body.pipe) {
                     response.body.pipe(res);
                     response.body.on('error', (pipeErr) => {
-                        console.error(`[Anima Proxy] 流管道错误:`, pipeErr);
+                        if (!once) console.error("[Anima Proxy] 流管道错误");
                         closeDispatcher();
                         try { res.end(); } catch (_) {}
                     });
@@ -3351,7 +3300,7 @@ async function init(router) {
                         }
                         res.end();
                     } catch (streamErr) {
-                        console.error(`[Anima Proxy] 流读取中断:`, streamErr);
+                        if (!once) console.error("[Anima Proxy] 流读取中断");
                         try { res.end(); } catch (_) {}
                     } finally {
                         closeDispatcher();
@@ -3363,20 +3312,33 @@ async function init(router) {
                 res.json(data);
             }
         } catch (error) {
-            console.error(`[Anima Proxy] 崩溃:`, error);
-            if (activeDispatcher) {
-                activeDispatcher.close().catch(() => {});
-                activeDispatcher = null;
-            }
+            if (!once) console.error("[Anima Proxy] 请求失败");
+            await closeDispatcher();
             if (!res.headersSent) {
-                res.status(502).json({ error: error.message });
+                res.status(502).json({ error: once ? 'Status response unavailable' : error.message });
             } else {
                 try { res.end(); } catch (_) {}
             }
         }
-    });
+    }
 
-    console.log("[Anima RAG] 后端服务已启动 (支持多聊天隔离)");
+    return routes;
+}
+
+async function init(router) {
+    const legacy = createRoutes(__dirname, defaultEngine);
+    const accounts = new Map();
+    for (const key of legacy.keys()) {
+        const [method, name] = key.split(' ');
+        router[method](name, (req, res) => {
+            const handle = req.user?.profile?.handle;
+            if (handle === 'default-user') return legacy.get(key)(req, res);
+            if (!handle || !req.user.directories?.root) return res.status(403).send('Missing user storage');
+            const root = path.join(req.user.directories.root, '.anima-rag', createHash('sha256').update(handle).digest('hex'));
+            if (!accounts.has(root)) accounts.set(root, createRoutes(root, defaultEngine.createEngine(path.join(root, 'data', 'bm25_indexes'))));
+            return accounts.get(root).get(key)(req, res);
+        });
+    }
 }
 
 module.exports = {

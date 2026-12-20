@@ -43,12 +43,12 @@ async function fixture(t) {
         routes.clear();
         await require(path.join(dir, 'index.js')).init({ get() {}, post: (name, fn) => routes.set(name, fn) });
         f.engine = require(path.join(dir, 'bm25_engine.js'));
-    }, async request(route, body, status = 200) {
+    }, async request(route, body, status = 200, user = { profile: { handle: 'default-user' } }) {
         const res = {
             code: 200, status(code) { this.code = code; return this; },
             send(data) { this.headersSent = true; this.data = data; }, json(data) { this.send(data); },
         };
-        await routes.get('/' + route)({ body: structuredClone(body) }, res);
+        await routes.get('/' + route)({ user, body: structuredClone(body) }, res);
         assert.equal(res.code, status, `${route}: ${JSON.stringify(res.data)}`);
         return res.data;
     } };
@@ -64,6 +64,105 @@ async function fixture(t) {
     await f.reload();
     return f;
 }
+
+function account(f, handle = 'default-user') {
+    const root = path.join(f.dir, 'users', handle);
+    const worlds = path.join(root, 'worlds');
+    fs.mkdirSync(worlds, { recursive: true });
+    const user = { profile: { handle }, directories: { root, worlds } };
+    const file = path.join(worlds, 'book.json');
+    const write = (text, modified) => {
+        const history = text == null ? [] : [{ unique_id: '1_1', batch_id: 1, narrative_time: 100, last_modified: modified }];
+        fs.writeFileSync(file, JSON.stringify({ entries: { 1: { content: text ? `<1_1>${text}</1_1>` : '', extra: { createdBy: 'anima_summary', history } } } }));
+        return { collectionId: 'A', book: 'book', expected: [{ index: '1_1', text, modified }], vector: true, bm25Config, apiConfig };
+    };
+    return { file, write, user, sync: (body, status) => f.request('memory/sync', body, status, user),
+        query: (text = 'lookup', keywords = 'orchid') => f.request('query', { ...query(['A'], text, keywords), sessionId: 'same' }, 200, user) };
+}
+
+function matching(result, text, version) {
+    for (const key of ['vector_chat_results', 'bm25_chat_results', 'merged_chat_results']) {
+        assert.deepEqual(result[key].map(hit => [hit.text, hit.version]), text ? [[text, version]] : [], key);
+    }
+}
+
+test('worldbook versions fence stale hits, queued writes, deletes, session echo and same-name users', async t => {
+    const f = await fixture(t);
+    const a = account(f), b = account(f, 'other');
+    const red = a.write('red orchid', 1);
+    const blue = b.write('blue orchid', 1);
+    const [one, two] = await Promise.all([a.sync(red), b.sync(blue), a.sync(red)]);
+    assert.equal(f.calls.length, 2);
+    assert.ok(one.success && two.success);
+    matching(await a.query(), 'red orchid', one.versions['1_1']);
+    matching(await b.query(), 'blue orchid', two.versions['1_1']);
+    const edit = a.write('purple orchid', 2);
+    matching(await a.query());
+    await a.sync(red, 409);
+    const version = (await a.sync(edit)).versions['1_1'];
+    assert.notEqual(version, one.versions['1_1']);
+    await f.reload();
+    matching(await a.query(), 'purple orchid', version);
+    assert.deepEqual((await a.query('')).bm25_chat_results.map(x => x.version), [version]);
+    const deletion = a.write(null);
+    matching(await a.query());
+    await a.sync(deletion);
+    await a.sync(deletion);
+    await f.reload();
+    matching(await a.query());
+    matching(await b.query(), 'blue orchid', two.versions['1_1']);
+});
+
+for (const failed of ['vector', 'bm25']) test(`worldbook ${failed} failure permits repeatable repair after reload`, async t => {
+    const f = await fixture(t);
+    const a = account(f);
+    await a.sync(a.write('old orchid', 1));
+    const edit = a.write('fresh orchid', 2);
+    if (failed === 'bm25') t.mock.method(f.engine, 'buildIndexBatch', async () => { throw Error('synthetic ENOSPC'); });
+    else f.upstream = input => input === 'fresh orchid' ? Response.json({ data: [] }) : null;
+    const partial = await a.sync(edit);
+    assert.deepEqual(partial.failed, [failed]);
+    const version = partial.versions['1_1'];
+    const result = await a.query();
+    assert.deepEqual(result[`${failed}_chat_results`], []);
+    assert.deepEqual(result.merged_chat_results.map(x => [x.text, x.version]), [['fresh orchid', version]]);
+    f.upstream = null;
+    await f.reload();
+    assert.ok((await a.sync({ ...edit, repair: true })).success);
+    const before = f.calls.length;
+    assert.ok((await a.sync({ ...edit, repair: true })).success);
+    assert.equal(f.calls.length, before);
+    matching(await a.query(), 'fresh orchid', version);
+});
+
+test('missing vector metadata and corrupt BM25 can be repaired from the book without a surviving index', async t => {
+    const f = await fixture(t);
+    const a = account(f);
+    const body = a.write('recover orchid', 1);
+    const version = (await a.sync(body)).versions['1_1'];
+    const folder = path.join(f.dir, 'vectors/A');
+    const manifest = JSON.parse(fs.readFileSync(path.join(folder, 'index.json'), 'utf8'));
+    fs.unlinkSync(path.join(folder, manifest.items[0].metadataFile));
+    fs.writeFileSync(path.join(f.dir, 'data/bm25_indexes/A.json'), '{');
+    await f.reload();
+    assert.ok((await a.sync({ ...body, repair: true })).success);
+    matching(await a.query(), 'recover orchid', version);
+    await f.request('query', query(['A']), 403, null);
+});
+
+test('worldbook changed during embedding prevents late publication, disabled vector costs zero', async t => {
+    const f = await fixture(t);
+    const a = account(f);
+    let edit;
+    f.upstream = input => { if (input === 'late orchid') edit = a.write('new orchid', 2); };
+    await a.sync(a.write('late orchid', 1), 409);
+    const synced = await a.sync({ ...edit, vector: false });
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual((await a.query('')).bm25_chat_results.map(x => x.version), [synced.versions['1_1']]);
+    assert.deepEqual((await a.query()).vector_chat_results, []);
+    fs.unlinkSync(a.file);
+    matching(await a.query());
+});
 
 test('two chats with equal slice IDs survive hybrid merge, scoped ignore and restart', async t => {
     const f = await fixture(t);
@@ -269,6 +368,43 @@ test('session echo does not reuse another collection with copied IDs', async t =
     assert.deepEqual((await echo('B', 'blue')).merged_chat_results.map(m => m.source), ['B']);
 });
 
+test('dynamic selection and post-echo ordering preserve timestamp, legacy index and stable tie rules', async t => {
+    const f = await fixture(t);
+    await f.request('insert', slice('A', 'synthetic seed'));
+    const LocalIndex = require(path.join(f.dir, 'lazy_vectra.js')).getLocalIndex();
+    let hits;
+    t.mock.method(LocalIndex.prototype, 'queryItems', async () => structuredClone(hits));
+    const cases = [
+        // Each pair arrives in the same score order, even when the first item has a later date.
+        [[200, '1_1'], [100, '2_1'], ['b', 'a']],
+        [[undefined, '10_1'], [100, '2_3'], ['b', 'a']],
+        [['invalid', '1_1'], [100, '2_3'], ['a', 'b']],
+        [[-1, '3_2'], [100, '3_1'], ['b', 'a']],
+        [[100, '1_10'], [100, '1_2'], ['b', 'a']],
+        [[100, '2_3'], [100, undefined], ['b', 'a']],
+        [[100, '10abc_4'], [100, '2_2'], ['b', 'a']],
+        [[100, 'bad_3'], [100, '1_1'], ['a', 'b']],
+        [[100, '1_bad'], [100, '1_1'], ['a', 'b']],
+        [[100, '1_1'], [100, '1_1'], ['a', 'b']],
+    ];
+    for (const [i, [first, second, expected]] of cases.entries()) {
+        hits = [first, second].map(([timestamp, index], n) => ({
+            score: 1, item: { id: n ? 'b' : 'a', metadata: { timestamp, index, text: 'synthetic' } },
+        }));
+        const sessionId = `order-${i}`;
+        const run = count => f.request('query', { sessionId, searchText: 'query', apiConfig,
+            chatContext: { ids: ['A'], strategy: { enabled: true, steps: [{ type: 'base', count }] } } });
+        // Echo records the first sort's order before the response is sorted again.
+        await run(2);
+        const session = JSON.parse(fs.readFileSync(path.join(f.dir, 'data', 'sessions', `${sessionId}.json`), 'utf8'));
+        assert.deepEqual(Object.values(session.memories).map(m => m.item.id), expected, `selection ${i}`);
+        // Select only a; b is now appended as an echo, exercising the second sort independently.
+        const { vector_chat_results: rows } = await run(1);
+        assert.deepEqual(rows.map(r => [r.id, r.is_echo]), expected.map(id => [id, id === 'b']), `echo ${i}`);
+    }
+    assert.equal(f.calls.length, 2, 'only the seed and one cached query need embeddings');
+});
+
 test('empty and numeric slice IDs preserve the query response contract', async t => {
     const f = await fixture(t);
     const empty = await f.request('query', {});
@@ -296,6 +432,48 @@ test('caller integration: Anima-Memory-System formatters consume both merged arr
     assert.equal(functions?.length, 2);
     const prompt = require('node:vm').runInNewContext(`${functions.join('\n')}\nformatMergedChat(payload.merged_chat_results) + '\\n' + formatMergedKb(payload.merged_kb_results)`, { payload: response }, { timeout: 1000 });
     assert.equal(prompt, 'red orchid\n\nblue orchid\n[Source: guide.txt]\norchid one\n...\norchid two');
+});
+
+test('Anima manual create/edit/delete and automatic batch use one source-aware pipeline through delayed worldbook saves', { skip: !fs.existsSync(interceptorPath) }, async t => {
+    const f = await fixture(t);
+    const a = account(f);
+    const read = name => fs.readFileSync(path.join(path.dirname(interceptorPath), `${name}.js`), 'utf8').replaceAll('\r\n', '\n');
+    const scope = { SillyTavern: { getContext: () => ({ chatId: 'A', extensionSettings: {} }) },
+        getSmartCollectionId: () => 'A', getEffectiveSettings: () => ({}), getBm25BackendConfig: () => bm25Config,
+        getOrInitNarrativeTime: () => 100, getAnimaConfig: () => ({ api: { rag: apiConfig } }),
+        window: {}, toastr: { warning: assert.fail }, setTimeout: fn => fn() };
+    let entries = [];
+    const save = () => fs.writeFileSync(a.file, JSON.stringify({ entries: Object.fromEntries(entries.map(e => [e.uid, e])) }));
+    scope.window.TavernHelper = {
+        getChatWorldbookName: () => 'book', getOrCreateChatWorldbook: () => 'book', getWorldbook: () => structuredClone(entries),
+        createWorldbookEntries(name, list) { entries.push(...list.map((e, uid) => ({ ...e, uid }))); },
+        updateWorldbookWith(name, fn) { entries = fn(structuredClone(entries)); save(); },
+    };
+    let delayed = true;
+    scope.$ = { async ajax({ url, data }) {
+        assert.equal(url, '/api/plugins/anima-rag/memory/sync');
+        if (delayed) {
+            delayed = false;
+            const response = await a.sync(JSON.parse(data), 409);
+            save();
+            throw { status: 409, responseJSON: response };
+        }
+        return a.sync(JSON.parse(data));
+    } };
+    const module = [read('memory_sync'), read('worldbook_api')].join('\n').replace(/^import .*;$/gm, '').replace(/^export /gm, '');
+    const api = Function(...Object.keys(scope), `${module}\nreturn {addSingleSummaryItem, updateSummaryContent, deleteSummaryItem, saveSummaryBatchToWorldbook, syncMemoryIndexes}`)(...Object.values(scope));
+    await api.addSingleSummaryItem('1_1', 1, 1, 'first orchid', []);
+    const row = () => entries[0].extra.history[0];
+    matching(await a.query(), 'first orchid', row().index_version);
+    assert.equal(row().vectorized && row().is_bm25_synced, true);
+    await api.updateSummaryContent('book', 0, '1_1', 'edited $& orchid', []);
+    matching(await a.query(), 'edited $& orchid', row().index_version);
+    await api.saveSummaryBatchToWorldbook([{ content: 'batch orchid' }], 1, 1, 3, {});
+    matching(await a.query(), 'batch orchid', row().index_version);
+    assert.equal(await api.syncMemoryIndexes('book', [], { repair: true }), true);
+    assert.equal(f.calls.filter(([input]) => input.endsWith('orchid')).length, 3);
+    await api.deleteSummaryItem('book', 0, '1_1');
+    matching(await a.query());
 });
 
 test('missing vector manifest stays absent on read', async t => {
@@ -332,6 +510,27 @@ test('invalid zip replacement leaves existing collection readable after reload',
     await f.reload();
     assert.equal((await f.request('query', query(['A']))).vector_chat_results[0]?.text, 'blue orchid');
 });
+
+for (const defect of ['mixed dimensions', 'duplicate IDs']) {
+    test(`zip import rejects ${defect} before replacing a live collection`, async t => {
+        const f = await fixture(t);
+        await f.request('insert', slice('A', 'red orchid'));
+        await f.request('insert', slice('B', 'blue orchid'));
+        await f.request('insert', slice('B', 'blue second', '1_2'));
+        const zip = new (require('adm-zip'))();
+        zip.addLocalFolder(path.join(f.dir, 'vectors/B'));
+        const manifest = JSON.parse(zip.readAsText('index.json'));
+        if (defect === 'mixed dimensions') manifest.items[1].vector.push(1);
+        else manifest.items[1].id = manifest.items[0].id;
+        zip.updateFile('index.json', Buffer.from(JSON.stringify(manifest)));
+        await f.request('import_collection', { collectionId: 'A', force: true, zipData: zip.toBuffer().toString('base64') }, 500);
+        for (let i = 0; i < 2; i++) {
+            const result = await f.request('query', query(['A']));
+            assert.deepEqual(result.vector_chat_results.map(x => x.text), ['red orchid']);
+            await f.reload();
+        }
+    });
+}
 
 test('incompatible embedding dimensions cannot replace previous state', async t => {
     const f = await fixture(t);
