@@ -1,4 +1,17 @@
 const path = require("path");
+const { AsyncLocalStorage } = require('node:async_hooks');
+const diagnostics = new AsyncLocalStorage();
+async function measuredFetch(stage, url, options) {
+    const report = diagnostics.getStore();
+    if (!report) return fetch(url, options);
+    const start = Date.now();
+    let code = 0;
+    try {
+        const response = await fetch(url, options);
+        code = response.status;
+        return response;
+    } finally { report(stage, code, Date.now() - start); }
+}
 const fs = require("fs");
 const yaml = require("js-yaml");
 const { getLocalIndex } = require("./lazy_vectra");
@@ -372,7 +385,7 @@ async function getEmbedding(text, config) {
 
 
 
-        const response = await fetch(fetchUrl, {
+        const response = await measuredFetch('embedding', fetchUrl, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
@@ -443,7 +456,7 @@ async function fetchRerank(query, documents, config) {
         console.log(
             `[Anima Rerank] 📡 发起重排请求 | 文档数: ${documents.length} | 模型: ${config.model}`,
         );
-        const response = await fetch(config.url, {
+        const response = await measuredFetch('rerank', config.url, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
@@ -3162,14 +3175,17 @@ if (!fs.existsSync(VECTOR_ROOT)) {
 
     router.post("/proxy/forward", (req, res) => forward(req, res, false));
     router.post("/proxy/status", (req, res) => {
+        let complete;
         try {
-            if (!req.app?.locals?.consumeStatusDispatch?.(req.user, req.body.statusTicket)) return res.sendStatus(409);
+            complete = req.app?.locals?.consumeStatusDispatch?.(req.user, req.body.statusTicket, true);
+            if (!complete) return res.sendStatus(409);
         } catch {
             return res.sendStatus(503);
         }
-        return forward(req, res, true);
+        return forward(req, res, true, typeof complete === 'function' ? complete : undefined)
+            .finally(() => { if (typeof complete === 'function') complete(); });
     });
-    async function forward(req, res, once) {
+    async function forward(req, res, once, complete) {
         const { targetUrl, method, headers, body, isStream } = req.body;
         if (!targetUrl)
             return res.status(400).json({ error: "Missing targetUrl" });
@@ -3250,7 +3266,7 @@ if (!fs.existsSync(VECTOR_ROOT)) {
             for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
                 activeDispatcher = createDispatcher();
                 try {
-                    response = await fetch(targetUrl, {
+                    response = await measuredFetch('upstream', targetUrl, {
                         ...fetchOptions,
                         ...(!canRetry && { redirect: 'error' }),
                         ...(activeDispatcher ? { dispatcher: activeDispatcher } : useProxy ? { proxy: stProxyConfig.url } : {}),
@@ -3282,6 +3298,30 @@ if (!fs.existsSync(VECTOR_ROOT)) {
                 res.setHeader("Content-Type", "text/event-stream");
                 res.setHeader("Cache-Control", "no-cache");
                 res.setHeader("Connection", "keep-alive");
+                if (complete) {
+                    const chunks = [];
+                    let bytes = 0;
+                    try {
+                        for await (const chunk of response.body) {
+                            bytes += chunk.length;
+                            if (bytes <= 512 * 1024) chunks.push(Buffer.from(chunk));
+                            if (!res.destroyed && !res.write(chunk)) {
+                                await new Promise(resolve => {
+                                    const resume = () => {
+                                        res.off('drain', resume);
+                                        res.off('close', resume);
+                                        resolve();
+                                    };
+                                    res.once('drain', resume).once('close', resume);
+                                    if (res.destroyed) resume();
+                                });
+                            }
+                        }
+                        if (res.destroyed && bytes <= 512 * 1024) complete(Buffer.concat(chunks), true);
+                        else if (!res.destroyed) res.end();
+                    } finally { await closeDispatcher(); }
+                    return;
+                }
                 res.on("close", closeDispatcher);
                 if (response.body.pipe) {
                     response.body.pipe(res);
@@ -3309,6 +3349,11 @@ if (!fs.existsSync(VECTOR_ROOT)) {
             } else {
                 const data = await readResponseJson(response);
                 closeDispatcher();
+                if (complete && res.destroyed) {
+                    const buffer = Buffer.from(JSON.stringify(data));
+                    if (buffer.length <= 512 * 1024) complete(buffer, false);
+                    return;
+                }
                 res.json(data);
             }
         } catch (error) {
@@ -3332,11 +3377,11 @@ async function init(router) {
         const [method, name] = key.split(' ');
         router[method](name, (req, res) => {
             const handle = req.user?.profile?.handle;
-            if (handle === 'default-user') return legacy.get(key)(req, res);
+            if (handle === 'default-user') return diagnostics.run(req.recordProviderStep, legacy.get(key), req, res);
             if (!handle || !req.user.directories?.root) return res.status(403).send('Missing user storage');
             const root = path.join(req.user.directories.root, '.anima-rag', createHash('sha256').update(handle).digest('hex'));
             if (!accounts.has(root)) accounts.set(root, createRoutes(root, defaultEngine.createEngine(path.join(root, 'data', 'bm25_indexes'))));
-            return accounts.get(root).get(key)(req, res);
+            return diagnostics.run(req.recordProviderStep, accounts.get(root).get(key), req, res);
         });
     }
 }
