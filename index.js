@@ -60,6 +60,25 @@ if (typeof global.fetch === "undefined") {
     );
 }
 
+// Only a deployed host can supply the optional, bounded error reader.
+async function readStatusFailure(response, res) {
+    let reader;
+    if (path.basename(__dirname) === 'anima-rag' && path.basename(path.dirname(__dirname)) === 'plugins') {
+        try {
+            reader = (await import('../../src/endpoints/backends/provider-failure.js')).readProviderFailure;
+        } catch { /* Older hosts have no provider diagnostics. */ }
+    }
+    if (typeof reader !== 'function') return readResponseText(response);
+
+    // Publish only after a complete read: a read exception belongs to the
+    // local 502 path. Never relay Retry-After for a single-use dispatch.
+    const headers = new Map();
+    await reader(response, { set: (name, value) => headers.set(name, value) });
+    for (const name of ['X-ST-Provider-Status', 'X-ST-Provider-Error']) {
+        if (headers.has(name)) res.setHeader(name, headers.get(name));
+    }
+}
+
 // undici is only needed by the proxy-forward route, so keep it out of startup.
 let undiciModule = null;
 function getUndici() {
@@ -3289,7 +3308,9 @@ if (!fs.existsSync(VECTOR_ROOT)) {
 
 
             if (!response.ok) {
-                const errText = await readResponseText(response);
+                const errText = once && req.originalUrl === '/api/plugins/anima-rag/proxy/status'
+                    ? await readStatusFailure(response, res)
+                    : await readResponseText(response);
                 closeDispatcher();
                 return res.status(response.status).send(once ? 'Status response unavailable' : errText);
             }
